@@ -4,6 +4,37 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30
+
+### Fixed
+
+- Interrupted and paced writes now report the full `WriteError.Written`
+  count, retire the session after an admitted write fails, and join
+  cancellation callbacks before another write can start. `Close` also
+  interrupts pacing; `SendSlow` writes the requested chunks.
+- Waits honor cancellation and relative timeouts even while input keeps
+  arriving. Background matching restarts after foreground consumption,
+  and line patterns respect the search window.
+- Echo synchronization and keepalive exchanges bypass session rules.
+  Keepalive preserves pending input and terminal state, skips active
+  writers, and closes the session on write failure. Drain preserves input
+  when a handler fails.
+- Group callbacks are canceled when their matched session closes, leases
+  are released after a callback panic, and live membership changes update
+  the active wait and member list together.
+- Interact redacts local echo across case boundaries and flushes pending
+  redacted output on normal completion. Interact and Relay avoid forwarding
+  the same bytes again after `NoConsume` matches.
+- Required recording failures remain visible to subsequent operations,
+  including failures from the JSONL event sink and transcript close.
+- Closing a quiet Unix PTY interrupts its read. Windows processes accept
+  explicit environments, including an empty environment.
+
+### Performance
+
+- Streaming fallback copies only the emitted prefix instead of the whole
+  pending buffer. Streaming benchmarks cover multiple output sizes.
+
 ## [0.4.0] - 2026-11-24
 
 ### Added
