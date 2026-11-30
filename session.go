@@ -53,9 +53,9 @@ type Session struct {
 	rules   atomic.Pointer[ruleSet]
 	rulesMu sync.Mutex // serializes SetRules
 
-	wmu sync.Mutex        // serializes writes and guards enc
-	enc *encoding.Encoder // WithCharset encoder, or nil
-	dec *streamDecoder    // WithCharset decoder, owned by the read pump
+	writing chan struct{}     // serializes writes and guards enc
+	enc     *encoding.Encoder // WithCharset encoder, or nil
+	dec     *streamDecoder    // WithCharset decoder, owned by the read pump
 
 	diagMu   sync.Mutex // guards the redaction filters and the transcript writes
 	rxFilter *redact.Filter
@@ -99,7 +99,7 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 		return nil, err
 	}
 	s := &Session{
-		id: newID(), t: t, o: o, in: newInbox(),
+		id: newID(), t: t, o: o, in: newInbox(), writing: make(chan struct{}, 1),
 		closeTransport: sync.OnceValue(t.Close), done: make(chan struct{}), finished: make(chan struct{}),
 		rxFilter: redact.New(""), txFilter: redact.New(""), life: newLifecycle(),
 	}

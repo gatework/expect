@@ -53,6 +53,24 @@ func TestSession_SendBreak(t *testing.T) {
 	}
 }
 
+func TestQueuedSendHonorsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, peer := pipe(t)
+		first := make(chan error, 1)
+		go func() { _, err := s.Send(t.Context(), "first"); first <- err }()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if n, err := s.Send(ctx, "second"); n != 0 || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued send = %d, %v", n, err)
+		}
+		peer.hear("first")
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestSession_SendNull(t *testing.T) {
 	t.Parallel()
 	s, p := pipe(t)

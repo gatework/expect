@@ -4,6 +4,10 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-11-30
+
+- Queued sends and break requests now honor cancellation while another writer owns the transport. Canceling a queued write leaves the active writer and session usable.
+
 ## [0.4.1] - 2026-11-30
 
 ### Fixed

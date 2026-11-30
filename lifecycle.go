@@ -241,16 +241,18 @@ func (s *Session) afterKeepalive() bool {
 func (s *Session) keepaliveOnce(ctx context.Context, l *lease) {
 	ctx, cancel := context.WithTimeout(ctx, keepaliveBound)
 	defer cancel()
-	if !s.wmu.TryLock() {
+	select {
+	case s.writing <- struct{}{}:
+	default:
 		return // a foreground writer is active, even if it is between bytes
 	}
 	l.pull()
 	if len(s.rx) > s.o.bufferLimit || l.ended() {
-		s.wmu.Unlock()
+		s.releaseWriter()
 		return
 	}
 	_, err := s.sendLocked(ctx, []byte(s.o.lineEnding), 0, nil)
-	s.wmu.Unlock()
+	s.releaseWriter()
 	if err != nil {
 		return
 	}

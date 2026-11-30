@@ -106,8 +106,13 @@ func (s *Session) SendBreak(ctx context.Context, d time.Duration) error {
 	if !ok {
 		return ErrBreakUnsupported
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
+	if err := s.acquireWriter(ctx); err != nil {
+		return err
+	}
+	defer s.releaseWriter()
+	if err := ctx.Err(); err != nil {
+		return s.closedErr(err)
+	}
 	if s.closed.Load() {
 		return ErrClosed
 	}
@@ -116,13 +121,28 @@ func (s *Session) SendBreak(ctx context.Context, d time.Duration) error {
 	return err
 }
 
+func (s *Session) acquireWriter(ctx context.Context) error {
+	select {
+	case s.writing <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return s.closedErr(ctx.Err())
+	case <-s.done:
+		return ErrClosed
+	}
+}
+
+func (s *Session) releaseWriter() { <-s.writing }
+
 // send writes p, paced when pacer is set, under the write lock.
 func (s *Session) send(ctx context.Context, p []byte, chunk int, pacer Pacer) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
+	if err := s.acquireWriter(ctx); err != nil {
+		return 0, err
+	}
+	defer s.releaseWriter()
 	return s.sendLocked(ctx, p, chunk, pacer)
 }
 
