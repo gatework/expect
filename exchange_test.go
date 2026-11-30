@@ -1,6 +1,7 @@
 package expect_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -215,4 +216,20 @@ func TestWithOutputLimit(t *testing.T) {
 	if _, err := s.Expect(t.Context(), nil, expect.WithOutputLimit(-1)); !errors.As(err, new(*expect.ConfigError)) {
 		t.Fatalf("negative limit: %v", err)
 	}
+}
+
+func TestKeepTimer_ExpiresBeforeBufferedPrompt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		p.say("page#")
+		slow := lit("pager", "page")
+		slow.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+			time.Sleep(2 * time.Second)
+			return expect.ContinueKeepTimer, nil
+		}
+		if r, err := s.Expect(t.Context(), []expect.Case{slow, lit("prompt", "#")}, expect.WithTimeout(time.Second)); !errors.Is(err, expect.ErrTimeout) || r.Before != "#" {
+			t.Fatalf("expired wait %+v: %v", r, err)
+		}
+	})
 }

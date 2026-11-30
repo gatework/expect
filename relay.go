@@ -75,6 +75,7 @@ type relayRoute struct {
 	m      *member
 	o      matchOptions
 	filter *outputFilter
+	routed int // prefix of pending input already forwarded or withheld
 }
 
 func newRelayRoute(i int, rt Route, earlier []Route, opts []MatchOption) (*relayRoute, error) {
@@ -140,12 +141,16 @@ func (r *relayRoute) step(ctx context.Context, w *waiter, flush bool) (bool, err
 		if r.rt.ForwardMatches {
 			end = mt.End
 		}
-		if err := r.forward(ctx, s.rx[:end]); err != nil {
+		if err := r.forwardTo(ctx, end); err != nil {
 			return true, err
 		}
+		r.routed = max(r.routed, mt.End)
 		out := r.m.fire(ctx, e, mt)
 		if out.err != nil || out.act == Return {
 			return true, cmpOr(out.err, errRelayDone)
+		}
+		if !e.c.NoConsume {
+			r.routed -= mt.End
 		}
 		if out.act == Continue {
 			w.timer.reset()
@@ -156,12 +161,13 @@ func (r *relayRoute) step(ctx context.Context, w *waiter, flush bool) (bool, err
 	if !flush && !ended {
 		cut = r.m.hold()
 	}
-	if err := r.forward(ctx, s.rx[:cut]); err != nil {
+	if err := r.forwardTo(ctx, cut); err != nil {
 		return true, err
 	}
 	if cut > 0 {
 		r.l.consume(cut)
 		r.m.reset()
+		r.routed -= cut
 	}
 	if !ended {
 		return false, nil
@@ -177,10 +183,11 @@ func (r *relayRoute) step(ctx context.Context, w *waiter, flush bool) (bool, err
 	return true, s.closedErr(s.rxErr)
 }
 
-func (r *relayRoute) forward(ctx context.Context, p []byte) error {
-	if len(p) == 0 {
+func (r *relayRoute) forwardTo(ctx context.Context, end int) error {
+	if end <= r.routed {
 		return nil
 	}
+	p := r.m.s.rx[r.routed:end]
 	if r.rt.Output != nil {
 		if _, err := r.rt.Output.Write(r.filter.Append(p)); err != nil {
 			return err
@@ -191,6 +198,7 @@ func (r *relayRoute) forward(ctx context.Context, p []byte) error {
 			return &RouteError{Route: r.index, Target: j, Written: n, Cause: err}
 		}
 	}
+	r.routed = end
 	return nil
 }
 

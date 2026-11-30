@@ -289,3 +289,24 @@ func TestIndexFoldASCII(t *testing.T) {
 		}
 	}
 }
+
+func TestLine_SearchWindow(t *testing.T) {
+	t.Parallel()
+	m, err := Line([]byte("router#"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		buf    string
+		window int
+		want   bool
+	}{
+		{"x\nrouter#  ", 8, false}, {"x\nrouter#  ", 9, true}, {"xrouter#", 7, false},
+	} {
+		var st State
+		mt, ok := m.Find([]byte(tt.buf), &st, Limits{Window: tt.window})
+		if ok != tt.want || ok && (mt.Start != 2 || mt.End != len(tt.buf)) {
+			t.Fatalf("%q window %d: %+v %v", tt.buf, tt.window, mt, ok)
+		}
+	}
+}

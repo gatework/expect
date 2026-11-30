@@ -337,6 +337,73 @@ func TestRelay(t *testing.T) {
 	}
 }
 
+func TestRelay_NoConsumeForwardsOnce(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		matches bool
+		want    string
+	}{
+		{"withhold", false, "head-key-gap-tail-more"},
+		{"forward", true, "head-key<P>-gap-tail<P>-more<END>"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				src, ps := pipe(t)
+				if err := src.Redact("key"); err != nil {
+					t.Fatal(err)
+				}
+				var targets []*expect.Session
+				var streams []chan string
+				for range 2 {
+					target, pd := pipe(t)
+					targets = append(targets, target)
+					stream := make(chan string, 1)
+					streams = append(streams, stream)
+					go func() {
+						data, _ := io.ReadAll(pd.conn)
+						stream <- string(data)
+					}()
+				}
+				var tee bytes.Buffer
+				var previews int
+				done := make(chan error, 1)
+				go func() {
+					done <- expect.Relay(t.Context(), []expect.Route{{
+						Source: src, Targets: targets, Output: &tee, ForwardMatches: tt.matches,
+						Cases: []expect.Case{
+							{Pattern: expect.Literal("<P>"), NoConsume: true, Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+								previews++
+								return expect.Continue, nil
+							}},
+							lit("end", "<END>"),
+						},
+					}})
+				}()
+				_, _ = io.WriteString(ps.conn, "head-key<P>-gap")
+				synctest.Wait()
+				_, _ = io.WriteString(ps.conn, "-tail<P>-more<END>")
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if previews != 2 {
+					t.Errorf("preview called %d times, want 2", previews)
+				}
+				for i, target := range targets {
+					_ = target.Close()
+					if got := <-streams[i]; got != tt.want {
+						t.Errorf("target %d got %q, want %q", i, got, tt.want)
+					}
+				}
+				if want := strings.Replace(tt.want, "key", expect.Mask, 1); tee.String() != want {
+					t.Errorf("tee got %q, want %q", tee.String(), want)
+				}
+			})
+		})
+	}
+}
+
 // TestRelay_HoldsSessionRulePrefix checks that a session rule split
 // across chunks is held back, matched and answered rather than forwarded.
 func TestRelay_HoldsSessionRulePrefix(t *testing.T) {
@@ -446,4 +513,105 @@ func TestSession_InteractOutputTimeout(t *testing.T) {
 			t.Fatalf("got %v, want ErrTimeout", err)
 		}
 	})
+}
+
+func TestBackground_ResumeAfterForegroundConsumption(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		b, err := s.StartBackground(t.Context(), []expect.Case{lit("ready", "ready")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.say("long stale input#")
+		synctest.Wait()
+		if err := b.Pause(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Poll(t.Context(), []expect.Case{lit("prompt", "#")}); err != nil {
+			t.Fatal(err)
+		}
+		p.say("ready")
+		synctest.Wait()
+		if err := b.Resume(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if r, err := b.Wait(ctx); err != nil || r.Match != "ready" {
+			t.Fatalf("resume: %+v %v", r, err)
+		}
+	})
+}
+
+func TestGroup_CloseCancelsHandler(t *testing.T) {
+	t.Parallel()
+	s, p := pipe(t)
+	g, err := expect.NewGroup(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := g.Expect(t.Context(), []expect.Case{{Pattern: expect.Literal("#"), Handler: func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
+			close(entered)
+			<-ctx.Done()
+			return expect.Return, ctx.Err()
+		}}})
+		done <- err
+	}()
+	p.say("#")
+	<-entered
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handler remained blocked after Close")
+	}
+}
+
+func TestInteract_LocalEchoRedactedAcrossCases(t *testing.T) {
+	t.Parallel()
+	s, _ := pipe(t)
+	if err := s.Redact("secret"); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a := lit("first", "sec")
+	a.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		return expect.Continue, nil
+	}
+	err := s.Interact(t.Context(), io.NopCloser(strings.NewReader("secret!")), &out, expect.WithInteractInputCases(a, lit("last", "ret!")), expect.WithInteractEcho(true), expect.WithInteractInputForward(false))
+	if err != nil || out.String() != "******!" {
+		t.Fatalf("echo %q: %v", out.String(), err)
+	}
+}
+
+func TestGroup_HandlerPanicReleasesLeases(t *testing.T) {
+	t.Parallel()
+	a, p := pipe(t)
+	b, q := pipe(t)
+	g, err := expect.NewGroup(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.say("!")
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("expected handler panic")
+			}
+		}()
+		_, _, _ = g.Expect(t.Context(), []expect.Case{{Pattern: expect.Literal("!"), Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) { panic("handler") }}})
+	}()
+	q.say("#")
+	if member, _, err := g.Expect(t.Context(), []expect.Case{lit("prompt", "#")}, expect.WithTimeout(time.Second)); err != nil || member != b {
+		t.Fatalf("group reuse: %v %v", member, err)
+	}
 }

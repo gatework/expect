@@ -59,7 +59,9 @@ func benchConn(b *testing.B, conn func() *chunkConn, size int, cases []expect.Ca
 		if _, err := s.Expect(b.Context(), cases); err != nil {
 			b.Fatal(err)
 		}
-		_ = s.Close()
+		if err := s.Close(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -169,16 +171,52 @@ func BenchmarkGroup_ChattyMember(b *testing.B) {
 	}
 }
 
-// BenchmarkSession_LargeOutputRecorded is LargeOutput with the default
-// recording formats plus jsonl written to a temporary directory.
-func BenchmarkSession_LargeOutputRecorded(b *testing.B) {
-	c := record.DefaultConfig()
-	c.Dir = b.TempDir()
-	c.Formats = []record.Format{record.FormatLog, record.FormatCast, record.FormatJSONL}
-	r, err := record.New(c)
-	if err != nil {
-		b.Fatal(err)
-	}
+// BenchmarkSession_Recording compares the same transport and prompt under each recording policy.
+func BenchmarkSession_Recording(b *testing.B) {
 	prompt := expect.MustCompile(`(?m)^[\w.-]+#[ \t]*$`)
-	benchSession(b, configBody, []expect.Case{{Pattern: prompt}}, expect.WithRecorder(r))
+	for _, mode := range []string{"off", "log_cast", "log_cast_jsonl"} {
+		b.Run(mode, func(b *testing.B) {
+			c := record.DefaultConfig()
+			c.Dir = b.TempDir()
+			c.Enabled = mode != "off"
+			if mode == "log_cast_jsonl" {
+				c.Formats = append(c.Formats, record.FormatJSONL)
+			}
+			r, err := record.New(c)
+			if err != nil {
+				b.Fatal(err)
+			}
+			benchSession(b, configBody, []expect.Case{{Pattern: prompt}}, expect.WithRecorder(r))
+		})
+	}
+}
+
+// BenchmarkSession_Streaming drains a burst already in the read-ahead queue.
+func BenchmarkSession_Streaming(b *testing.B) {
+	body := []byte(strings.Repeat("interface up\r\n", 9000))
+	for _, limit := range []int{4 << 10, 64 << 10} {
+		b.Run(fmt.Sprintf("%dKiB", limit>>10), func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				c := newChunkConn(body)
+				c.eof = true
+				s, err := expect.NewSession(c, expect.WithoutRecording(), expect.WithBufferLimit(limit))
+				if err != nil {
+					b.Fatal(err)
+				}
+				<-s.Done()
+				seen := 0
+				r, err := s.Expect(b.Context(), []expect.Case{{Pattern: expect.EOF()}}, expect.WithStreamingFallback(func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+					seen += len(r.Match)
+					return expect.Continue, nil
+				}))
+				if err != nil || seen+len(r.Before) != len(body) {
+					b.Fatalf("received %d bytes, %v", seen+len(r.Before), err)
+				}
+				if err := s.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

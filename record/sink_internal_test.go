@@ -2,6 +2,7 @@ package record
 
 import (
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -98,5 +99,29 @@ func TestBufferedFile_Through(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(path); string(got) != "now\n" {
 		t.Fatalf("not written through: %q", got)
+	}
+}
+
+func TestTranscript_RequiredFailurePersists(t *testing.T) {
+	t.Parallel()
+	r, err := New(Config{Enabled: true, Required: true, Dir: t.TempDir(), Formats: []Format{FormatLog}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := r.Open(Meta{Session: "sticky"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.closers[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	first := tr.Received([]byte("input"))
+	if first == nil {
+		t.Fatal("required recorder accepted failed write")
+	}
+	for _, err := range []error{tr.Sent(nil), tr.Sent([]byte("next")), tr.Close()} {
+		if !errors.Is(err, first) {
+			t.Fatalf("lost first failure: %v", err)
+		}
 	}
 }

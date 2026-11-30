@@ -143,7 +143,7 @@ func (b *Background) run(ctx context.Context, w *waiter) {
 		} else if !normal {
 			b.err = &CallbackError{Kind: CallbackExited}
 		}
-		if b.err != nil && !errors.Is(b.err, context.Canceled) {
+		if w.members[0].l.held && b.err != nil && !errors.Is(b.err, context.Canceled) {
 			w.members[0].waitFailed(ctx, OpBackground, w.o, b.err)
 		}
 		w.members[0].l.release()

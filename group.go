@@ -69,15 +69,17 @@ func (g *Group) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (
 
 	w := newWaiter(o, wake, members...)
 	w.control, w.cases = run.ctl, cases
+	defer func() {
+		for _, m := range w.members {
+			m.l.release()
+		}
+		g.mu.Lock()
+		g.run = nil
+		close(run.done)
+		g.mu.Unlock()
+	}()
 	start := time.Now()
 	m, r, err := w.wait(ctx)
-	g.mu.Lock()
-	g.run = nil
-	close(run.done)
-	g.mu.Unlock()
-	for _, m := range w.members {
-		m.l.release()
-	}
 	if m == nil || m.l == nil {
 		return nil, r, err
 	}
@@ -108,7 +110,9 @@ func (g *Group) Add(ctx context.Context, s *Session) error {
 		if err != nil {
 			return err
 		}
-		w.members = append(w.members, newMember(l, w.cases, w.o))
+		m := newMember(l, w.cases, w.o)
+		m.group = true
+		w.members = append(w.members, m)
 		return nil
 	})
 }
@@ -144,13 +148,16 @@ func (g *Group) change(ctx context.Context, list func() error, live func(*waiter
 		g.mu.Unlock()
 		reply := make(chan error, 1)
 		select {
-		case run.ctl <- func(w *waiter) { reply <- live(w) }:
-			if err := <-reply; err != nil {
-				return err
-			}
+		case run.ctl <- func(w *waiter) {
 			g.mu.Lock()
 			defer g.mu.Unlock()
-			return list()
+			if err := live(w); err != nil {
+				reply <- err
+				return
+			}
+			reply <- list()
+		}:
+			return <-reply
 		case <-run.done:
 			// The Expect ended first; apply the change to the list.
 		case <-ctx.Done():
@@ -181,7 +188,9 @@ func (g *Group) lease(wake chan struct{}, cases []Case, o matchOptions) ([]*memb
 			}
 			return nil, err
 		}
-		members = append(members, newMember(l, cases, o))
+		m := newMember(l, cases, o)
+		m.group = true
+		members = append(members, m)
 	}
 	return members, nil
 }

@@ -35,10 +35,10 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 	o.idle = quiet
 	w := newWaiter(o, l.wake, newMember(l, nil, o))
 	m, r, err := w.run(ctx)
-	if errors.Is(err, ErrIdleTimeout) || m != nil && m.l.ended() && !errors.Is(err, ErrTimeout) {
+	if w.drainQuiet || w.inputEnd {
 		r = m.pending()
 		m.l.consume(len(s.rx))
-		if errors.Is(err, ErrIdleTimeout) {
+		if w.drainQuiet {
 			err = nil
 		}
 	}
@@ -116,7 +116,9 @@ func (s *Session) awaitEcho(ctx context.Context, l *lease, line string, o matchO
 			eo.timeout = min(o.echoWait, o.timeout)
 		}
 	}
-	w := newWaiter(eo, l.wake, newMember(l, []Case{{Name: "echo", Pattern: p}}, eo))
+	m := newMember(l, []Case{{Name: "echo", Pattern: p}}, eo)
+	m.skipSessionRules = true
+	w := newWaiter(eo, l.wake, m)
 	_, r, err := w.run(ctx)
 	switch {
 	case err == nil:
@@ -129,8 +131,10 @@ func (s *Session) awaitEcho(ctx context.Context, l *lease, line string, o matchO
 
 // discard drops the input pending on a held lease and returns its size.
 func (l *lease) discard() int {
+	pending := len(l.s.rx)
+	l.consume(pending)
 	l.pull()
 	n := len(l.s.rx)
 	l.consume(n)
-	return n
+	return pending + n
 }

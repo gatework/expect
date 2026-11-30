@@ -48,7 +48,7 @@ type Session struct {
 	rxErr    error     // terminal read error, once seen by a receiver
 	version  uint64    // changes whenever rx changes
 	vt       vt.Filter // WithTerminalFilter state across chunks
-	rewrites uint64    // counts erasures of pending bytes; scans restart
+	rewrites uint64    // counts consumption and erasures of pending bytes; scans restart
 
 	rules   atomic.Pointer[ruleSet]
 	rulesMu sync.Mutex // serializes SetRules
@@ -66,14 +66,16 @@ type Session struct {
 
 	// scope ends when the session closes; it bounds handler contexts. It
 	// is lifecycle state, not a request context.
-	scope     context.Context //nolint:containedctx // lifecycle scope, cancelled by Close
-	cancel    context.CancelFunc
-	closed    atomic.Bool
-	done      chan struct{}
-	closeOnce sync.Once
-	closeErr  error
-	pump      sync.WaitGroup
-	life      lifecycle
+	scope          context.Context //nolint:containedctx // lifecycle scope, cancelled by Close
+	cancel         context.CancelFunc
+	closed         atomic.Bool
+	done           chan struct{}
+	closeOnce      sync.Once
+	finished       chan struct{}
+	closeErr       error
+	pump           sync.WaitGroup
+	life           lifecycle
+	closeTransport func() error
 }
 
 type ruleSet struct {
@@ -97,7 +99,8 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 		return nil, err
 	}
 	s := &Session{
-		id: newID(), t: t, o: o, in: newInbox(), done: make(chan struct{}),
+		id: newID(), t: t, o: o, in: newInbox(),
+		closeTransport: sync.OnceValue(t.Close), done: make(chan struct{}), finished: make(chan struct{}),
 		rxFilter: redact.New(""), txFilter: redact.New(""), life: newLifecycle(),
 	}
 	if o.charset != nil {
@@ -135,19 +138,8 @@ func (s *Session) Transcript() []string { return s.tr.Paths() }
 // It does not wait for handlers to return. Close is idempotent and
 // returns the same error each time.
 func (s *Session) Close() error {
-	s.closeOnce.Do(func() {
-		start := time.Now()
-		s.end(ErrClosed)
-		s.closed.Store(true)
-		close(s.done)
-		s.cancel()
-		err := s.t.Close()
-		s.joinPump(s.scope)
-		s.life.bg.Wait()
-		s.emit(s.scope, Event{Op: OpClose, Duration: time.Since(start), Err: classify(err)})
-		s.logClosed(s.scope, err)
-		s.closeErr = errors.Join(err, s.finishTranscript())
-	})
+	s.startClose(ErrClosed)
+	<-s.finished
 	return s.closeErr
 }
 
@@ -206,6 +198,26 @@ func (s *Session) String() string { return fmt.Sprintf("expect.Session(%s)", s.i
 
 // GoString is String.
 func (s *Session) GoString() string { return s.String() }
+
+// startClose lets a retiring writer signal shutdown without joining itself.
+func (s *Session) startClose(cause error) {
+	s.closeOnce.Do(func() {
+		start := time.Now()
+		s.end(cause)
+		s.closed.Store(true)
+		close(s.done)
+		s.cancel()
+		go func() {
+			defer close(s.finished)
+			err := s.closeTransport()
+			s.joinPump(s.scope)
+			s.life.bg.Wait()
+			s.emit(s.scope, Event{Op: OpClose, Duration: time.Since(start), Err: classify(err)})
+			s.logClosed(s.scope, err)
+			s.closeErr = errors.Join(err, s.finishTranscript())
+		}()
+	})
+}
 
 // readLoop is the only reader of the transport. It exits on a read error
 // or when the session closes.

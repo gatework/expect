@@ -212,8 +212,8 @@ func (s *Session) keepalive(ctx context.Context, interval time.Duration) {
 		l := &lease{s: s, wake: make(chan struct{}, 1), held: true}
 		s.in.attach(l.wake)
 		s.keepaliveOnce(ctx, l)
-		s.life.keeping.Store(nil)
 		l.release()
+		s.life.keeping.Store(nil)
 		close(done)
 	}
 }
@@ -241,18 +241,28 @@ func (s *Session) afterKeepalive() bool {
 func (s *Session) keepaliveOnce(ctx context.Context, l *lease) {
 	ctx, cancel := context.WithTimeout(ctx, keepaliveBound)
 	defer cancel()
+	if !s.wmu.TryLock() {
+		return // a foreground writer is active, even if it is between bytes
+	}
 	l.pull()
-	keep := len(s.rx)
-	if _, err := s.SendLine(ctx, ""); err != nil {
+	if len(s.rx) > s.o.bufferLimit || l.ended() {
+		s.wmu.Unlock()
+		return
+	}
+	_, err := s.sendLocked(ctx, []byte(s.o.lineEnding), 0, nil)
+	s.wmu.Unlock()
+	if err != nil {
 		return
 	}
 	o := matchOptions{timeout: keepaliveBound, idle: keepaliveQuiet}
-	w := newWaiter(o, l.wake, newMember(l, nil, o))
+	pending, filter, version, rewrites := s.rx, s.vt, s.version, s.rewrites
+	s.rx = nil
+	s.vt.Reset()
+	m := newMember(l, nil, o)
+	m.skipSessionRules = true
+	w := newWaiter(o, l.wake, m)
 	_, _, _ = w.run(ctx)
-	dropped := len(s.rx) - keep
-	if dropped > 0 {
-		s.rx = s.rx[:keep]
-		s.version++
-	}
-	s.log.LogAttrs(ctx, slog.LevelDebug, "expect: keepalive", slog.Int("discarded", max(dropped, 0)))
+	dropped := len(s.rx)
+	s.rx, s.vt, s.version, s.rewrites = pending, filter, version, rewrites
+	s.log.LogAttrs(ctx, slog.LevelDebug, "expect: keepalive", slog.Int("discarded", dropped))
 }

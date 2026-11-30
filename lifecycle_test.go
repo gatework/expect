@@ -329,3 +329,54 @@ func TestMatchTrace_Scan(t *testing.T) {
 		t.Fatalf("tail %s", tail)
 	}
 }
+
+func TestKeepalive_WriteFailureCloses(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := pipe(t, expect.WithKeepalive(time.Minute), expect.WithWriteTimeout(time.Second))
+		<-s.Done()
+		if _, ok := errors.AsType[*expect.WriteError](s.Err()); !ok {
+			t.Fatalf("Err=%v", s.Err())
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestKeepalive_PreservesPendingRules(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithKeepalive(time.Minute), expect.WithBefore(lit("notice", "NOTICE")), expect.WithTerminalFilter())
+		_, _ = io.WriteString(p.conn, "NOTICE")
+		go func() { p.hear("\n"); _, _ = io.WriteString(p.conn, "\b#") }()
+		time.Sleep(time.Minute + time.Second)
+		r, err := s.Poll(t.Context(), nil)
+		if err != nil || r.Match != "NOTICE" {
+			t.Fatalf("pending rule: %v %q", err, r.Match)
+		}
+	})
+}
+
+func TestKeepalive_SkipsActiveWriter(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithKeepalive(time.Minute))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sending := make(chan error, 1)
+		go func() { _, err := s.SendSlow(ctx, "ab", 1, time.Hour); sending <- err }()
+		p.hear("a")
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		start := time.Now()
+		_, err := s.Poll(t.Context(), nil)
+		if !errors.Is(err, expect.ErrTimeout) || time.Since(start) != 0 {
+			t.Fatalf("poll after %v: %v", time.Since(start), err)
+		}
+		cancel()
+		if err := <-sending; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	})
+}
