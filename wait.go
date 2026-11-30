@@ -353,8 +353,8 @@ func (m *member) fireEvent(ctx context.Context, e *entry, n int) outcome {
 // fallback.
 func (w *waiter) streamOut(ctx context.Context, m *member) outcome {
 	n := max(1, min(streamWindow, m.s.o.bufferLimit)/2)
-	r := m.pending()
-	r.Before, r.Match, r.Scope, r.Start, r.End = "", string(m.s.rx[:n]), ScopeStream, 0, n
+	r := failed(m.s.id, nil)
+	r.Match, r.Scope, r.Start, r.End = string(m.s.rx[:n]), ScopeStream, 0, n
 	m.l.consume(n)
 	m.reset()
 	act, err := m.invoke(ctx, w.o.stream, r)
