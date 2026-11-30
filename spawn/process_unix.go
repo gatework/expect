@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"github.com/gatework/expect"
@@ -54,7 +55,12 @@ func Start(ctx context.Context, program string, args []string, opts ...Option) (
 			return nil, errors.Join(fmt.Errorf("spawn: raw mode: %w", err), p.abort())
 		}
 	}
-	p.s, err = expect.NewSession(&terminal{File: f}, o.sessionOptions()...)
+	master, err := pollableMaster(f)
+	if err != nil {
+		return nil, errors.Join(err, p.abort())
+	}
+	p.pty = master
+	p.s, err = expect.NewSession(&terminal{File: master}, o.sessionOptions()...)
 	if err != nil {
 		return nil, errors.Join(err, p.abort())
 	}
@@ -163,4 +169,24 @@ func (t *terminal) SetEcho(enabled bool) error { return setEcho(int(t.Fd()), ena
 // Break asserts a line break for d (at least the system default).
 func (t *terminal) Break(ctx context.Context, d time.Duration) error {
 	return sendBreak(ctx, int(t.Fd()), d)
+}
+
+// pollableMaster replaces the original master with a nonblocking File so
+// the Go poller can interrupt a quiet Read when the session closes.
+func pollableMaster(f *os.File) (*os.File, error) {
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.SetNonblock(fd, true); err != nil {
+		return nil, errors.Join(err, unix.Close(fd))
+	}
+	master := os.NewFile(uintptr(fd), f.Name())
+	if err = master.SetDeadline(time.Time{}); err != nil {
+		return nil, errors.Join(err, master.Close())
+	}
+	if err = f.Close(); err != nil {
+		return nil, errors.Join(err, master.Close())
+	}
+	return master, nil
 }

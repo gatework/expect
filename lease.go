@@ -109,6 +109,7 @@ func (l *lease) consume(n int) {
 		s.rx = s.rx[:copy(s.rx, s.rx[n:])]
 	}
 	s.version++
+	s.rewrites++
 }
 
 // ended reports whether input ended and nothing is queued any more.

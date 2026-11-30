@@ -393,3 +393,31 @@ func TestEchoWait_Synchronizes(t *testing.T) {
 		}
 	})
 }
+
+func TestDrain_OverflowAtEOF(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithBufferLimit(4))
+		if _, err := io.WriteString(p.conn, "12345"); err != nil {
+			t.Fatal(err)
+		}
+		_ = p.conn.Close()
+		synctest.Wait()
+		if r, err := s.Drain(t.Context(), time.Second); !errors.Is(err, expect.ErrBufferLimit) || r.Before != "12345" {
+			t.Fatalf("drain %+v: %v", r, err)
+		}
+		if r, err := s.Poll(t.Context(), []expect.Case{lit("retained", "12345")}); err != nil || r.Match != "12345" {
+			t.Fatalf("pending %+v: %v", r, err)
+		}
+	})
+}
+
+func TestEcho_IgnoresEarlierRule(t *testing.T) {
+	t.Parallel()
+	s, p := pipe(t, expect.WithLineEnding("\n"), expect.WithBefore(lit("stale", "old")))
+	go func() { p.hear("show\n"); p.say("old#show\r\nfresh#") }()
+	r, err := s.Exchange(t.Context(), "show", []expect.Case{lit("prompt", "#")}, expect.WithEcho())
+	if err != nil || r.Before != "\r\nfresh" {
+		t.Fatalf("after echo %+v: %v", r, err)
+	}
+}

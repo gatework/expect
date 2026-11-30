@@ -29,15 +29,17 @@ type entry struct {
 // member is one session taking part in a wait: a single Expect has one,
 // a Group several.
 type member struct {
-	l        *lease
-	s        *Session
-	cases    []*entry // foreground cases selecting this session
-	call     []*entry // WithRules
-	before   []*entry
-	after    []*entry
-	rulesAt  uint64
-	ruled    bool
-	rewrites uint64 // the session's rewrites when scans last restarted
+	group            bool
+	skipSessionRules bool // internal exchanges match only their own cases
+	l                *lease
+	s                *Session
+	cases            []*entry // foreground cases selecting this session
+	call             []*entry // WithRules
+	before           []*entry
+	after            []*entry
+	rulesAt          uint64
+	ruled            bool
+	rewrites         uint64 // the session's rewrites when scans last restarted
 	// settling is a Settle case waiting for quiet input since version
 	// settleAt; it fires at settleDue unless input changes first.
 	settling  *entry
@@ -52,17 +54,19 @@ type member struct {
 // waiter runs the matching loop over its members until a case returns or
 // the wait fails. All matching state belongs to the goroutine running it.
 type waiter struct {
-	members []*member
-	cases   []Case // for members joining a Group wait
-	o       matchOptions
-	wake    chan struct{}
-	next    int // round-robin start for fairness across members
-	timer   budget
-	idle    budget
-	settle  *time.Timer // fires at the earliest settleDue of the members
-	due     time.Time   // when settle is armed for
-	noWait  bool        // Poll: Settle cases fire at once
-	control chan func(*waiter)
+	members    []*member
+	cases      []Case // for members joining a Group wait
+	o          matchOptions
+	wake       chan struct{}
+	next       int // round-robin start for fairness across members
+	timer      budget
+	idle       budget
+	settle     *time.Timer // fires at the earliest settleDue of the members
+	due        time.Time   // when settle is armed for
+	drainQuiet bool        // the idle timer ended the wait
+	inputEnd   bool        // an unmatched terminal read error ended the wait
+	noWait     bool        // Poll: Settle cases fire at once
+	control    chan func(*waiter)
 }
 
 // lazyText describes a returning result whose text is taken from the end
@@ -117,7 +121,18 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 	defer w.idle.stop()
 	defer w.stopSettle()
 	for {
-		if out := w.step(ctx); out.fired || out.ending {
+		if err := ctx.Err(); err != nil {
+			m := w.first()
+			return m, m.pending(), m.s.closedErr(err)
+		}
+		var out outcome
+		select {
+		case <-w.timer.c():
+			out = w.timeout(ctx)
+		default:
+			out = w.step(ctx)
+		}
+		if out.fired || out.ending {
 			if out.err != nil || out.act == Return {
 				return out.m, out.r, out.err
 			}
@@ -130,14 +145,14 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 		select {
 		case <-w.settleC():
 		case <-ctx.Done():
-			m := w.first()
-			return m, m.pending(), m.s.closedErr(ctx.Err())
+			continue
 		case <-w.wake:
 		case <-w.timer.c():
 			if out := w.timeout(ctx); out.err != nil || out.act == Return {
 				return out.m, out.r, out.err
 			}
 		case <-w.idle.c():
+			w.drainQuiet = true
 			m := w.first()
 			return m, m.pending(), ErrIdleTimeout
 		case f := <-w.control:
@@ -258,6 +273,7 @@ func (w *waiter) end(ctx context.Context, m *member) outcome {
 			return m.fireEvent(ctx, e, len(m.s.rx))
 		}
 	}
+	w.inputEnd = true
 	return outcome{m: m, r: m.pending(), err: m.s.closedErr(err), ending: true}
 }
 
@@ -341,7 +357,7 @@ func (w *waiter) streamOut(ctx context.Context, m *member) outcome {
 	r.Before, r.Match, r.Scope, r.Start, r.End = "", string(m.s.rx[:n]), ScopeStream, 0, n
 	m.l.consume(n)
 	m.reset()
-	act, err := w.o.stream(ctx, m.s, r)
+	act, err := m.invoke(ctx, w.o.stream, r)
 	if act == Continue {
 		act = ContinueKeepTimer
 	}
@@ -354,8 +370,18 @@ func (m *member) handle(ctx context.Context, e *entry, r Result, n int) outcome 
 	if e.c.Handler == nil {
 		return outcome{m: m, r: r, act: Return, fired: true}
 	}
-	act, err := e.c.Handler(ctx, m.s, r)
+	act, err := m.invoke(ctx, e.c.Handler, r)
 	return outcome{m: m, r: r, act: act, err: err, fired: true}
+}
+
+// invoke bounds a group callback by the lifetime of its matched session.
+func (m *member) invoke(ctx context.Context, handler Handler, r Result) (Action, error) {
+	if m.group {
+		var cancel context.CancelFunc
+		ctx, cancel = m.s.scoped(ctx)
+		defer cancel()
+	}
+	return handler(ctx, m.s, r)
 }
 
 func (w *waiter) first() *member {
@@ -384,9 +410,8 @@ func (m *member) groups() [4][]*entry { return [4][]*entry{m.before, m.cases, m.
 // within it the earliest match, or the first declared with Declaration.
 func (m *member) scanText(o matchOptions) (*entry, scan.Match, bool) {
 	if m.rewrites != m.s.rewrites {
-		// The terminal filter erased pending bytes: offsets moved.
+		// Consumption or terminal editing moved the pending offsets.
 		m.reset()
-		m.rewrites = m.s.rewrites
 	}
 	lim := scan.Limits{Final: m.l.ended(), Window: o.window}
 	for _, g := range m.groups() {
@@ -450,6 +475,9 @@ func (m *member) event(kinds ...patternKind) *entry {
 
 // refreshRules switches to the current session rules when they changed.
 func (m *member) refreshRules() {
+	if m.skipSessionRules {
+		return
+	}
 	rs := m.s.rules.Load()
 	if m.ruled && rs.version == m.rulesAt {
 		return
@@ -475,6 +503,8 @@ func (m *member) take(n, keep int) (outcome, bool) {
 
 // reset forgets search progress after the buffer was consumed.
 func (m *member) reset() {
+	m.rewrites = m.s.rewrites
+	m.settling = nil
 	for _, g := range m.groups() {
 		for _, e := range g {
 			e.st.Reset()
@@ -514,7 +544,12 @@ func (m *member) output(r Result) Result {
 	return r
 }
 
-func (m *member) pending() Result { return failed(m.s.id, m.s.rx) }
+func (m *member) pending() Result {
+	if m.l == nil || !m.l.held {
+		return failed(m.s.id, nil)
+	}
+	return failed(m.s.id, m.s.rx)
+}
 
 // result describes a text match. With lt, Before (and with lt.match also
 // Match and captures) are left to output.

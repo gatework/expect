@@ -44,7 +44,12 @@ func NewConsole(opts ...Option) (*Console, error) {
 			return nil, errors.Join(fmt.Errorf("spawn: raw mode: %w", err), c.closeFiles())
 		}
 	}
-	if c.s, err = expect.NewSession(&terminal{File: master}, o.sessionOptions()...); err != nil {
+	pollable, err := pollableMaster(master)
+	if err != nil {
+		return nil, errors.Join(err, c.closeFiles())
+	}
+	c.master = pollable
+	if c.s, err = expect.NewSession(&terminal{File: pollable}, o.sessionOptions()...); err != nil {
 		return nil, errors.Join(err, c.closeFiles())
 	}
 	return c, nil
@@ -81,7 +86,7 @@ func (c *Console) TTY() *os.File { return c.tty }
 func (c *Console) Terminal() Terminal { return &terminal{File: c.master} }
 
 // Close closes the Session and both PTY ends.
-func (c *Console) Close() error { return errors.Join(c.s.Close(), c.closeTTY()) }
+func (c *Console) Close() error { return errors.Join(c.closeTTY(), c.s.Close()) }
 
 // String identifies the console.
 func (c *Console) String() string { return "spawn.Console" }

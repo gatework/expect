@@ -112,3 +112,27 @@ func TestSession_Resize(t *testing.T) {
 	}
 	_, _ = s.SendLine(t.Context(), "")
 }
+
+func TestQuietPTY_Close(t *testing.T) {
+	t.Parallel()
+	c, err := spawn.NewConsole(spawn.WithSessionOptions(expect.WithoutRecording()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := start(t.Context(), t, "printf ready; read answer")
+	if _, err := p.Session().Expect(t.Context(), []expect.Case{{Pattern: expect.Literal("ready")}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, closePTY := range []func() error{c.Session().Close, c.Close, p.Session().Close, p.Close} {
+		done := make(chan error, 1)
+		go func() { done <- closePTY() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("quiet PTY did not close")
+		}
+	}
+}

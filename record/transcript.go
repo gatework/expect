@@ -33,6 +33,7 @@ type Transcript struct {
 	paths    []string
 	closed   bool
 	required bool
+	failure  error
 	logger   *slog.Logger
 	now      func() time.Time
 }
@@ -42,8 +43,8 @@ type Transcript struct {
 func (t *Transcript) Resize(cols, rows int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed || t.cast == nil {
-		return nil
+	if t.closed || t.failure != nil || t.cast == nil {
+		return t.failure
 	}
 	if err := t.cast.event(t.now(), "r", []byte(fmt.Sprintf("%dx%d", cols, rows))); err != nil {
 		t.cast = nil
@@ -75,7 +76,7 @@ func (t *Transcript) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
-		return nil
+		return t.failure
 	}
 	t.closed = true
 	var errs []error
@@ -85,17 +86,17 @@ func (t *Transcript) Close() error {
 	for _, c := range t.closers {
 		errs = append(errs, c.Close())
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return t.fail(err)
+	}
+	return t.failure
 }
 
 func (t *Transcript) write(d Direction, p []byte) error {
-	if len(p) == 0 {
-		return nil
-	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
-		return nil
+	if t.closed || t.failure != nil || len(p) == 0 || t.text == nil && t.cast == nil {
+		return t.failure
 	}
 	at := t.now()
 	if t.text != nil {
@@ -121,7 +122,10 @@ func (t *Transcript) write(d Direction, p []byte) error {
 // returns nil.
 func (t *Transcript) fail(err error) error {
 	if t.required {
-		return err
+		if t.failure == nil {
+			t.failure = err
+		}
+		return t.failure
 	}
 	t.logger.Warn("record: transcript file dropped", "err", err)
 	return nil
@@ -139,7 +143,7 @@ func (t *Transcript) open(f Format, path string, m Meta, start time.Time, maxMB 
 		t.text = &textSink{w: &capped{w: bf, limit: limit, marker: "\n--- recording truncated: size limit ---\n"}}
 	case FormatJSONL:
 		w := &capped{w: bf, limit: limit, marker: `{"msg":"record: truncated: size limit"}` + "\n"}
-		t.events = slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug})
+		t.events = slog.NewJSONHandler(&eventWriter{t: t, w: w}, &slog.HandlerOptions{Level: slog.LevelDebug})
 	case FormatCast:
 		c, err := newCastSink(bf, m, start, limit)
 		if err != nil {
@@ -177,5 +181,30 @@ func (c *capped) Write(p []byte) (int, error) {
 	}
 	n, err := c.w.Write(p)
 	c.size += int64(n)
+	return n, err
+}
+
+// eventWriter reports failures of the slog sink to subsequent transcript operations.
+type eventWriter struct {
+	t *Transcript
+	w io.Writer
+}
+
+func (e *eventWriter) Write(p []byte) (int, error) {
+	e.t.mu.Lock()
+	defer e.t.mu.Unlock()
+	if e.t.failure != nil {
+		return 0, e.t.failure
+	}
+	if e.w == nil || e.t.closed {
+		return len(p), nil
+	}
+	n, err := e.w.Write(p)
+	if err != nil {
+		e.w = nil
+		if err = e.t.fail(fmt.Errorf("record: jsonl: %w", err)); err == nil {
+			return len(p), nil
+		}
+	}
 	return n, err
 }

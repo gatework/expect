@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"unsafe"
 
@@ -138,7 +137,7 @@ func (p *Process) create(program string, args []string, o options) error {
 	}
 	var pi windows.ProcessInformation
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED)
-	if err := windows.CreateProcess(nil, cmdline, nil, nil, false, flags, env, dir, &si.StartupInfo, &pi); err != nil {
+	if err := windows.CreateProcess(nil, cmdline, nil, nil, false, flags, unsafe.SliceData(env), dir, &si.StartupInfo, &pi); err != nil {
 		return fmt.Errorf("spawn: start %s: %w", program, err)
 	}
 	defer windows.CloseHandle(pi.Thread)
@@ -183,15 +182,23 @@ func killOnCloseJob(proc windows.Handle) (windows.Handle, error) {
 	return job, nil
 }
 
-func environmentBlock(env []string) (*uint16, error) {
+func environmentBlock(env []string) ([]uint16, error) {
 	if env == nil {
 		return nil, nil
 	}
-	block, err := windows.UTF16FromString(strings.Join(env, "\x00") + "\x00")
-	if err != nil {
-		return nil, fmt.Errorf("spawn: environment: %w", err)
+	var block []uint16
+	for _, entry := range env {
+		encoded, err := windows.UTF16FromString(entry)
+		if err != nil {
+			return nil, fmt.Errorf("spawn: environment: %w", err)
+		}
+		block = append(block, encoded...)
 	}
-	return &block[0], nil
+	if len(block) == 0 {
+		block = append(block, 0)
+	}
+	block = append(block, 0)
+	return block, nil
 }
 
 // conPTY is a pseudo console with its pipe ends.

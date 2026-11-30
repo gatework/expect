@@ -3,8 +3,10 @@ package expect_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -163,5 +165,142 @@ func TestSession_Resize(t *testing.T) {
 		if err != nil || len(cast.Frames) != 1 || cast.Frames[0].Kind != record.FrameResize || cast.Frames[0].Data != "132x40" {
 			t.Fatalf("cast %+v, %v", cast, err)
 		}
+	}
+}
+
+type chunkWriter struct {
+	*chunkConn
+	writes []string
+	failAt int
+}
+
+func (c *chunkWriter) Write(p []byte) (int, error) {
+	c.writes = append(c.writes, string(p))
+	if len(c.writes) == c.failAt {
+		return len(p), io.ErrUnexpectedEOF
+	}
+	return len(p), nil
+}
+
+func TestSession_SendSlowChunks(t *testing.T) {
+	t.Parallel()
+	c := &chunkWriter{chunkConn: newChunkConn(nil)}
+	s, err := expect.NewSession(c, expect.WithoutRecording())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	n, err := s.SendSlow(t.Context(), "abcdefg", 3, 0)
+	if n != 7 || err != nil || !slices.Equal(c.writes, []string{"abc", "def", "g"}) {
+		t.Fatalf("writes %q, n=%d, err=%v", c.writes, n, err)
+	}
+}
+
+func TestSession_PacedWritten(t *testing.T) {
+	t.Parallel()
+	c := &chunkWriter{chunkConn: newChunkConn(nil), failAt: 2}
+	s, err := expect.NewSession(c, expect.WithoutRecording())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	n, err := s.SendPaced(t.Context(), "abc", func(int) time.Duration { return 0 })
+	we, ok := errors.AsType[*expect.WriteError](err)
+	if !ok || we.Written != 2 || n != 2 || s.Stats().Sent != 2 || !errors.Is(s.Err(), we) || len(c.writes) != 2 {
+		t.Fatalf("n=%d err=%v stats=%+v writes=%d", n, err, s.Stats(), len(c.writes))
+	}
+}
+
+func TestSession_CloseInterruptsPacing(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		result := make(chan error, 1)
+		go func() { _, err := s.SendSlow(t.Context(), "ab", 1, time.Hour); result <- err }()
+		p.hear("a")
+		synctest.Wait()
+		start := time.Now()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err := <-result
+		we, ok := errors.AsType[*expect.WriteError](err)
+		if !ok || we.Written != 1 || !errors.Is(err, expect.ErrClosed) || time.Since(start) != 0 {
+			t.Fatalf("after %v: %v", time.Since(start), err)
+		}
+	})
+}
+
+// racingWrite returns success while the cancellation callback is still in
+// the transport. release models the callback acquiring the transport lock.
+type racingWrite struct {
+	*chunkConn
+	cancel           context.CancelFunc
+	entered, release chan struct{}
+	fallback         bool
+}
+
+func (c *racingWrite) Write(p []byte) (int, error) {
+	if c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
+		<-c.entered
+	}
+	return len(p), nil
+}
+
+func (c *racingWrite) SetWriteDeadline(d time.Time) error {
+	if c.fallback {
+		return errors.ErrUnsupported
+	}
+	if !d.IsZero() && d.Before(time.Now()) {
+		close(c.entered)
+		<-c.release
+	}
+	return nil
+}
+
+func (c *racingWrite) Close() error {
+	if c.fallback {
+		c.once.Do(func() { close(c.entered); <-c.release; close(c.closed) })
+		return nil
+	}
+	return c.chunkConn.Close()
+}
+
+func TestSession_SendJoinsInterrupt(t *testing.T) {
+	t.Parallel()
+	for _, fallback := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c := &racingWrite{chunkConn: newChunkConn(nil), cancel: cancel, entered: make(chan struct{}), release: make(chan struct{}), fallback: fallback}
+			s, err := expect.NewSession(c, expect.WithoutRecording())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			result := make(chan error, 1)
+			go func() { _, err := s.Send(ctx, "a"); result <- err }()
+			<-c.entered
+			synctest.Wait()
+			select {
+			case <-result:
+				close(c.release)
+				t.Fatal("send returned while the cancellation callback still owned the transport")
+			default:
+			}
+			close(c.release)
+			err = <-result
+			if fallback {
+				if we, ok := errors.AsType[*expect.WriteError](err); !ok || we.Written != 1 {
+					t.Fatalf("closed transport: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else if _, err := s.Send(t.Context(), "b"); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

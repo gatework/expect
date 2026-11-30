@@ -60,10 +60,16 @@ func (s *Session) interact(ctx context.Context, input io.ReadCloser, output io.W
 		remote: newMember(l, o.output, mo), local: newEntries(o.input, ScopeCase, s),
 		timer: newBudget(mo.timeout), idle: newBudget(o.inputTimeout), forwarded: len(s.rx),
 	}
+	if o.echo {
+		it.echo = s.newOutputFilter()
+	}
 	defer it.timer.stop()
 	defer it.idle.stop()
 	start := time.Now()
 	err = it.run(ctx)
+	if err == nil {
+		err = it.flush()
+	}
 	s.emit(ctx, Event{Op: OpInteract, Duration: time.Since(start), Err: classify(err)})
 	return err
 }
@@ -75,6 +81,7 @@ type interaction struct {
 	o         interactOptions
 	out       io.Writer
 	filter    *outputFilter
+	echo      *outputFilter
 	in        *reader
 	remote    *member  // output cases over the peer stream
 	local     []*entry // input cases
@@ -128,7 +135,9 @@ func (it *interaction) remoteStep(ctx context.Context) (bool, error) {
 			break
 		}
 		out := it.remote.fire(ctx, e, mt)
-		it.forwarded = max(0, it.forwarded-mt.End)
+		if !e.c.NoConsume {
+			it.forwarded = max(0, it.forwarded-mt.End)
+		}
 		if out.err != nil || out.act == Return {
 			return true, out.err
 		}
@@ -143,7 +152,10 @@ func (it *interaction) remoteStep(ctx context.Context) (bool, error) {
 		it.forwarded = max(0, it.forwarded-n)
 	}
 	if it.l.ended() {
-		return true, it.finish(s.rxErr)
+		if cleanEOF(s.rxErr) {
+			return true, nil
+		}
+		return true, s.closedErr(s.rxErr)
 	}
 	return false, nil
 }
@@ -157,17 +169,20 @@ func (it *interaction) show(p []byte) error {
 	return err
 }
 
-// finish flushes output at the end of the peer stream.
-func (it *interaction) finish(rerr error) error {
+// flush emits the redacted tails of both output streams.
+func (it *interaction) flush() error {
 	if it.o.outputForward {
 		if _, err := it.out.Write(it.filter.Finish()); err != nil {
 			return err
 		}
 	}
-	if cleanEOF(rerr) {
-		return nil
+	if it.echo != nil {
+		if p := it.echo.Finish(); len(p) > 0 {
+			_, err := it.out.Write(p)
+			return err
+		}
 	}
-	return it.s.closedErr(rerr)
+	return nil
 }
 
 // localInput handles one chunk of operator input.
@@ -263,7 +278,7 @@ func (it *interaction) fireLocal(ctx context.Context, e *entry, mt scan.Match) (
 		}
 	}
 	if it.o.echo {
-		if _, err := it.out.Write(match); err != nil {
+		if _, err := it.out.Write(it.echo.Append(match)); err != nil {
 			return true, err
 		}
 	}

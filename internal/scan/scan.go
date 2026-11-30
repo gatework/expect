@@ -151,7 +151,7 @@ func (m *Matcher) Find(buf []byte, st *State, lim Limits) (Match, bool) {
 		}
 		return m.findLiteral(buf, st, lim)
 	case kindLine:
-		return m.findLine(buf)
+		return m.findLine(buf, lim.Window)
 	case kindRegexp:
 		return m.findRegexp(buf, st, lim)
 	case kindAll:
@@ -220,10 +220,11 @@ func (m *Matcher) findLiteral(buf []byte, st *State, lim Limits) (Match, bool) {
 	return Match{}, false
 }
 
-func (m *Matcher) findLine(buf []byte) (Match, bool) {
-	end := len(bytes.TrimRight(buf, " \t\x00"))
+func (m *Matcher) findLine(buf []byte, window int) (Match, bool) {
+	base := windowStart(0, len(buf), window)
+	end := base + len(bytes.TrimRight(buf[base:], " \t\x00"))
 	s := end - len(m.lit)
-	if s < 0 {
+	if s < base {
 		return Match{}, false
 	}
 	text := buf[s:end]
