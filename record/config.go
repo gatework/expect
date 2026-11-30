@@ -36,6 +36,8 @@ var ErrConfig = errors.New("record: invalid configuration")
 // take it in New. Environment variables are read only by ParseConfig and
 // ConfigFromEnv; a Config built in code is used as is.
 type Config struct {
+	// Home overrides the process home for default and tilde-relative recording paths.
+	Home string `env:"-"`
 	// Enabled turns recording on. EXPECT_RECORD (on/off, true/false, 1/0).
 	Enabled bool `env:"EXPECT_RECORD" envDefault:"on"`
 	// Dir is the transcript root; "~/" expands to the home directory.
@@ -153,7 +155,11 @@ func (c Config) root() (string, error) {
 	if dir != "" && dir != "~" && !strings.HasPrefix(dir, "~/") {
 		return filepath.Clean(dir), nil
 	}
-	home, err := os.UserHomeDir()
+	home := c.Home
+	var err error
+	if home == "" {
+		home, err = os.UserHomeDir()
+	}
 	if err != nil {
 		return "", fmt.Errorf("record: home directory: %w", err)
 	}

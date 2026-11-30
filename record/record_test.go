@@ -68,6 +68,22 @@ func TestNew_DefaultDir(t *testing.T) {
 	}
 }
 
+func TestNew_InjectedHome(t *testing.T) {
+	t.Parallel()
+	cfg := record.DefaultConfig()
+	cfg.Home = t.TempDir()
+	for dir, suffix := range map[string]string{"": record.DefaultDir, "~": ".", "~/logs": "logs"} {
+		cfg.Dir = dir
+		r, err := record.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(cfg.Home, suffix); r.Dir() != want {
+			t.Fatalf("Dir for %q = %q, want %q", dir, r.Dir(), want)
+		}
+	}
+}
+
 func TestNew_Prune(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
