@@ -25,7 +25,7 @@ func (s *Session) Expect(ctx context.Context, cases []Case, opts ...MatchOption)
 	if err != nil {
 		return failed(s.id, nil), err
 	}
-	l, err := s.acquire(nil)
+	l, err := s.acquire(ctx, nil)
 	if err != nil {
 		return failed(s.id, nil), err
 	}
@@ -49,7 +49,7 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	if err != nil {
 		return failed(s.id, nil), err
 	}
-	l, err := s.acquire(nil)
+	l, err := s.acquire(ctx, nil)
 	if err != nil {
 		return failed(s.id, nil), err
 	}
@@ -102,7 +102,7 @@ func (s *Session) Poll(ctx context.Context, cases []Case, opts ...MatchOption) (
 	if err != nil {
 		return failed(s.id, nil), err
 	}
-	l, err := s.acquire(nil)
+	l, err := s.acquire(ctx, nil)
 	if err != nil {
 		return failed(s.id, nil), err
 	}

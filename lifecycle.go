@@ -221,7 +221,7 @@ func (s *Session) keepalive(ctx context.Context, interval time.Duration) {
 // afterKeepalive waits for a running keepalive to release the input and
 // takes it, so a receiver never fails with ErrBusy because of one. It
 // reports false when the input is held by a real receiver.
-func (s *Session) afterKeepalive() bool {
+func (s *Session) afterKeepalive(ctx context.Context) bool {
 	for {
 		ch := s.life.keeping.Load()
 		if ch == nil {
@@ -229,6 +229,8 @@ func (s *Session) afterKeepalive() bool {
 		}
 		select {
 		case <-*ch:
+		case <-ctx.Done():
+			return false
 		case <-s.done:
 			return false
 		}

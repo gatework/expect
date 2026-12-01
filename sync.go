@@ -24,7 +24,7 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 	if err != nil {
 		return failed(s.id, nil), err
 	}
-	l, err := s.acquire(nil)
+	l, err := s.acquire(ctx, nil)
 	if err != nil {
 		return failed(s.id, nil), err
 	}

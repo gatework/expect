@@ -44,7 +44,7 @@ func (s *Session) interact(ctx context.Context, input io.ReadCloser, output io.W
 	if err != nil {
 		return err
 	}
-	l, err := s.acquire(nil)
+	l, err := s.acquire(ctx, nil)
 	if err != nil {
 		return err
 	}

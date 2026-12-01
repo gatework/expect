@@ -17,7 +17,7 @@ type Background struct {
 	s      *Session
 	ctx    context.Context //nolint:containedctx // the wait's lifetime, cancelled by Stop
 	ctl    chan func(*waiter)
-	resume chan chan error
+	resume chan func(*lease) bool
 	cancel context.CancelFunc
 	done   chan struct{}
 	pmu    sync.Mutex // serializes Pause and Resume
@@ -38,14 +38,14 @@ func (s *Session) StartBackground(ctx context.Context, cases []Case, opts ...Mat
 	if !o.timeoutSet {
 		o.timeout = NoTimeout
 	}
-	l, err := s.acquire(nil)
+	l, err := s.acquire(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	ctx, stopScope := s.scoped(ctx)
 	ctx, cancel := context.WithCancel(ctx)
 	b := &Background{
-		s: s, ctx: ctx, ctl: make(chan func(*waiter)), resume: make(chan chan error),
+		s: s, ctx: ctx, ctl: make(chan func(*waiter)), resume: make(chan func(*lease) bool),
 		cancel: func() { cancel(); stopScope() }, done: make(chan struct{}),
 	}
 	w := newWaiter(o, l.wake, newMember(l, cases, o))
@@ -92,7 +92,11 @@ func (b *Background) Resume(ctx context.Context) error {
 	}
 	reply := make(chan error, 1)
 	select {
-	case b.resume <- reply:
+	case b.resume <- func(l *lease) bool {
+		err := l.reacquire(ctx)
+		reply <- err
+		return err == nil
+	}:
 	case <-b.done:
 		return ErrClosed
 	case <-ctx.Done():
@@ -161,14 +165,12 @@ func (b *Background) waitResume(w *waiter) {
 	m := w.members[0]
 	for {
 		select {
-		case reply := <-b.resume:
-			if err := m.l.reacquire(); err != nil {
-				reply <- err
+		case resume := <-b.resume:
+			if !resume(m.l) {
 				continue
 			}
 			w.timer.resume()
 			w.idle.resume()
-			reply <- nil
 			return
 		case <-b.ctx.Done():
 			return

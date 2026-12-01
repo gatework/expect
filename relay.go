@@ -46,7 +46,7 @@ func Relay(ctx context.Context, routes []Route, opts ...MatchOption) error {
 		}
 	}()
 	for i, rt := range routes {
-		r, err := newRelayRoute(i, rt, routes[:i], opts)
+		r, err := newRelayRoute(ctx, i, rt, routes[:i], opts)
 		if err != nil {
 			return err
 		}
@@ -78,7 +78,7 @@ type relayRoute struct {
 	routed int // prefix of pending input already forwarded or withheld
 }
 
-func newRelayRoute(i int, rt Route, earlier []Route, opts []MatchOption) (*relayRoute, error) {
+func newRelayRoute(ctx context.Context, i int, rt Route, earlier []Route, opts []MatchOption) (*relayRoute, error) {
 	if rt.Source == nil || slices.Contains(rt.Targets, nil) {
 		return nil, configError("relay route", "nil session")
 	}
@@ -89,7 +89,7 @@ func newRelayRoute(i int, rt Route, earlier []Route, opts []MatchOption) (*relay
 	if err != nil {
 		return nil, err
 	}
-	l, err := rt.Source.acquire(nil)
+	l, err := rt.Source.acquire(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
