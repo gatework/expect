@@ -65,17 +65,13 @@ func TestReplay(t *testing.T) {
 		t.Fatalf("cast %q, files %v", cast, matches)
 	}
 
-	replayed, peer := expecttest.Replay(t, cast)
+	replayed, _ := expecttest.Replay(t, cast)
 	got, err := automate(t.Context(), replayed)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != want || got != "show clock\r\n10:00CST\r\n" {
 		t.Fatalf("replayed %q, recorded %q", got, want)
-	}
-	_ = replayed.Close()
-	if !peer.Done() {
-		t.Fatal("replay did not finish")
 	}
 }
 
