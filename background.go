@@ -5,8 +5,9 @@ import (
 	"errors"
 	"log/slog"
 	"runtime/debug"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // Background is a wait running on its own goroutine, for example to
@@ -20,7 +21,7 @@ type Background struct {
 	resume chan func(*lease) bool
 	cancel context.CancelFunc
 	done   chan struct{}
-	pmu    sync.Mutex // serializes Pause and Resume
+	pmu    *semaphore.Weighted // serializes Pause and Resume
 	paused bool
 	r      Result
 	err    error
@@ -45,7 +46,7 @@ func (s *Session) StartBackground(ctx context.Context, cases []Case, opts ...Mat
 	ctx, stopScope := s.scoped(ctx)
 	ctx, cancel := context.WithCancel(ctx)
 	b := &Background{
-		s: s, ctx: ctx, ctl: make(chan func(*waiter)), resume: make(chan func(*lease) bool),
+		s: s, ctx: ctx, pmu: semaphore.NewWeighted(1), ctl: make(chan func(*waiter)), resume: make(chan func(*lease) bool),
 		cancel: func() { cancel(); stopScope() }, done: make(chan struct{}),
 	}
 	w := newWaiter(o, l.wake, newMember(l, cases, o))
@@ -57,8 +58,10 @@ func (s *Session) StartBackground(ctx context.Context, cases []Case, opts ...Mat
 // Pause waits for the running handler to return, freezes the relative
 // timers and releases the input. The parent context keeps running.
 func (b *Background) Pause(ctx context.Context) error {
-	b.pmu.Lock()
-	defer b.pmu.Unlock()
+	if err := b.pmu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer b.pmu.Release(1)
 	if b.paused {
 		return nil
 	}
@@ -85,8 +88,10 @@ func (b *Background) Pause(ctx context.Context) error {
 // Resume takes the input again. It returns ErrBusy while a foreground
 // receiver holds it; the Background then stays paused.
 func (b *Background) Resume(ctx context.Context) error {
-	b.pmu.Lock()
-	defer b.pmu.Unlock()
+	if err := b.pmu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer b.pmu.Release(1)
 	if !b.paused {
 		return nil
 	}

@@ -102,6 +102,46 @@ func TestBackground_PauseResume(t *testing.T) {
 	})
 }
 
+func TestBackground_QueuedControlsRespectDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, peer := pipe(t)
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		b, err := s.StartBackground(t.Context(), []expect.Case{{
+			Pattern: expect.Literal("hold"),
+			Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+				close(entered)
+				<-release
+				return expect.Continue, nil
+			},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer.say("hold")
+		<-entered
+		paused := make(chan error, 1)
+		go func() { paused <- b.Pause(t.Context()) }()
+		synctest.Wait()
+		for _, control := range []func(context.Context) error{b.Pause, b.Resume} {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			err := control(ctx)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("queued control = %v", err)
+			}
+		}
+		close(release)
+		if err := <-paused; err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Stop(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestBackground_Stop(t *testing.T) {
 	t.Parallel()
 	s, _ := pipe(t)
