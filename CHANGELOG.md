@@ -4,6 +4,11 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-02
+
+- Concurrent background Pause and Resume calls now honor cancellation while waiting for ownership.
+- Relay flushes pending redacted output when a returning case ends the routes.
+
 ## [0.6.0] - 2026-12-02
 
 - `Exchange` returns the accepted byte count and write completion flag for the initial line, including when the device disconnects or the caller cancels the wait.
