@@ -59,7 +59,12 @@ func Relay(ctx context.Context, routes []Route, opts ...MatchOption) error {
 	}
 	err := g.Wait()
 	if errors.Is(err, errRelayDone) {
+		// Every route has stopped. Flush only bytes already forwarded to
+		// its redaction filter, including tails held by sibling routes.
 		err = nil
+		for _, r := range rs {
+			err = errors.Join(err, r.finishOutput())
+		}
 	}
 	for _, r := range rs {
 		r.m.s.emit(ctx, Event{Op: OpRelay, Duration: time.Since(start), Err: classify(err)})
@@ -172,15 +177,20 @@ func (r *relayRoute) step(ctx context.Context, w *waiter, flush bool) (bool, err
 	if !ended {
 		return false, nil
 	}
-	if r.rt.Output != nil {
-		if _, err := r.rt.Output.Write(r.filter.Finish()); err != nil {
-			return true, err
-		}
-	}
 	if cleanEOF(s.rxErr) {
 		return true, errRelayDone
 	}
-	return true, s.closedErr(s.rxErr)
+	return true, errors.Join(s.closedErr(s.rxErr), r.finishOutput())
+}
+
+func (r *relayRoute) finishOutput() error {
+	if r.rt.Output != nil {
+		if tail := r.filter.Finish(); len(tail) > 0 {
+			_, err := r.rt.Output.Write(tail)
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *relayRoute) forwardTo(ctx context.Context, end int) error {
@@ -189,8 +199,10 @@ func (r *relayRoute) forwardTo(ctx context.Context, end int) error {
 	}
 	p := r.m.s.rx[r.routed:end]
 	if r.rt.Output != nil {
-		if _, err := r.rt.Output.Write(r.filter.Append(p)); err != nil {
-			return err
+		if visible := r.filter.Append(p); len(visible) > 0 {
+			if _, err := r.rt.Output.Write(visible); err != nil {
+				return err
+			}
 		}
 	}
 	for j, t := range r.rt.Targets {

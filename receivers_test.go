@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -374,6 +375,40 @@ func TestRelay(t *testing.T) {
 	}
 	if tee.String() != "line1\nline2\n" {
 		t.Fatalf("tee %q", tee.String())
+	}
+}
+
+func TestRelay_ReturnFlushesRedactedTail(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{false, true} {
+		src, ps := pipe(t)
+		dst, pd := pipe(t)
+		if err := src.RedactPattern(regexp.MustCompile("key=(.+)")); err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		var writer io.Writer = &output
+		if fail {
+			reader, pipeWriter := io.Pipe()
+			_ = reader.Close()
+			writer = pipeWriter
+		}
+		ps.say("key=fixture<END>")
+		done := make(chan error, 1)
+		go func() {
+			done <- expect.Relay(t.Context(), []expect.Route{{
+				Source: src, Targets: []*expect.Session{dst}, Output: writer,
+				Cases: []expect.Case{lit("end", "<END>")},
+			}})
+		}()
+		pd.hear("key=fixture")
+		if err := <-done; fail {
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("final write = %v", err)
+			}
+		} else if err != nil || output.String() != "key="+expect.Mask {
+			t.Fatalf("output %q, err %v", output.String(), err)
+		}
 	}
 }
 
