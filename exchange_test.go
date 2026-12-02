@@ -38,6 +38,9 @@ func TestSession_ExchangeInterfaces(t *testing.T) {
 			t.Fatalf("%s: %v", ifc, err)
 		}
 		want := "\r\nThis will clear the interface. Continue? [Y/N]:Y\r\nInfo: Succeeded.\r\n[r1]"
+		if !r.Sent || r.Written != len("clear configuration interface "+ifc+"\r") {
+			t.Fatalf("%s: sent=%t written=%d", ifc, r.Sent, r.Written)
+		}
 		if r.Name != "prompt" || r.Output != want || r.Before != "Y\r\nInfo: Succeeded.\r\n" {
 			t.Fatalf("%s: name %q output %q before %q", ifc, r.Name, r.Output, r.Before)
 		}
@@ -53,8 +56,8 @@ func TestSession_ExchangeBusySendsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Exchange(t.Context(), "reload", []expect.Case{lit("prompt", "#")}); !errors.Is(err, expect.ErrBusy) {
-		t.Fatalf("got %v, want ErrBusy", err)
+	if r, err := s.Exchange(t.Context(), "reload", []expect.Case{lit("prompt", "#")}); !errors.Is(err, expect.ErrBusy) || r.Sent || r.Written != 0 {
+		t.Fatalf("busy exchange: sent=%t written=%d err=%v", r.Sent, r.Written, err)
 	}
 	if err := bg.Stop(t.Context()); err != nil {
 		t.Fatal(err)
@@ -64,6 +67,52 @@ func TestSession_ExchangeBusySendsNothing(t *testing.T) {
 	}
 	if n, err := p.conn.Read(make([]byte, 16)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("peer read %d bytes, %v", n, err)
+	}
+}
+
+func TestExchangeWriteEvidence(t *testing.T) {
+	t.Parallel()
+	const wire = "configure\r\n"
+	for _, tt := range []struct {
+		name   string
+		read   int
+		cancel bool
+	}{
+		{"zero byte write timeout", 0, false},
+		{"partial write disconnect", 3, false},
+		{"sent before disconnect", len(wire), false},
+		{"sent before cancellation", len(wire), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t, expect.WithLineEnding("\r\n"), expect.WithWriteTimeout(time.Second))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.read > 0 {
+					go func() {
+						p.hear(wire[:tt.read])
+						if tt.cancel {
+							cancel()
+						} else {
+							_ = p.conn.Close()
+						}
+					}()
+				}
+				r, err := s.Exchange(ctx, "configure", []expect.Case{lit("prompt", "#")})
+				complete := tt.read == len(wire)
+				if err == nil || r.Written != tt.read || r.Sent != complete {
+					t.Fatalf("sent=%t written=%d err=%v", r.Sent, r.Written, err)
+				}
+				we, failedWrite := errors.AsType[*expect.WriteError](err)
+				if failedWrite == complete || (failedWrite && we.Written != tt.read) {
+					t.Fatalf("write error = %v, read %d", we, tt.read)
+				}
+				if tt.cancel && !errors.Is(err, context.Canceled) {
+					t.Fatalf("lost cancellation: %v", err)
+				}
+			})
+		})
 	}
 }
 

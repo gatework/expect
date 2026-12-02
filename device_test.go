@@ -302,9 +302,9 @@ func TestEcho_Missing(t *testing.T) {
 			p.hear("secret\n")
 			_, _ = io.WriteString(p.conn, "\r\nr1#")
 		}()
-		_, err := s.Exchange(t.Context(), "secret", []expect.Case{lit("prompt", "r1#")}, expect.WithEcho(), expect.WithTimeout(time.Second))
-		if !errors.Is(err, expect.ErrNoEcho) || !errors.Is(err, expect.ErrTimeout) {
-			t.Fatalf("got %v", err)
+		r, err := s.Exchange(t.Context(), "secret", []expect.Case{lit("prompt", "r1#")}, expect.WithEcho(), expect.WithTimeout(time.Second))
+		if !errors.Is(err, expect.ErrNoEcho) || !errors.Is(err, expect.ErrTimeout) || !r.Sent || r.Written != len("secret\n") {
+			t.Fatalf("missing echo: sent=%t written=%d err=%v", r.Sent, r.Written, err)
 		}
 	})
 }
