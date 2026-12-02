@@ -44,7 +44,7 @@ func (s *Session) Expect(ctx context.Context, cases []Case, opts ...MatchOption)
 // It always collects Result.Output (see WithOutput): the answered
 // confirmations, pagers and the returning case, in order. On failure the
 // unconsumed input is in Before.
-func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts ...MatchOption) (Result, error) {
+func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts ...MatchOption) (result Result, err error) {
 	o, err := s.prepare(cases, opts)
 	if err != nil {
 		return failed(s.id, nil), err
@@ -60,8 +60,12 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	if o.echo && line != "" {
 		stale = l.discard()
 	}
-	if _, err := s.SendLine(ctx, line); err != nil {
-		return failed(s.id, s.rx), err
+	written, sendErr := s.SendLine(ctx, line)
+	defer func() {
+		result.Written, result.Sent = written, sendErr == nil
+	}()
+	if sendErr != nil {
+		return failed(s.id, s.rx), sendErr
 	}
 	if o.echo && line != "" {
 		start := time.Now()

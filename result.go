@@ -56,6 +56,13 @@ func (c Capture) GoString() string { return c.String() }
 type Result struct {
 	Session string
 	Source  MatchSource
+	// Written is the number of wire bytes accepted for Exchange's initial
+	// line, including its encoded line ending. Replies from handlers are excluded.
+	Written int
+	// Sent means that initial write completed successfully, even if waiting
+	// for the echo or response subsequently failed. On an admitted write
+	// failure, WriteError may report zero bytes and Sent is false.
+	Sent bool
 	// Name is the matched case's name.
 	Name  string
 	Scope RuleScope

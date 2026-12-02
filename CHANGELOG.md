@@ -4,6 +4,10 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+- `Exchange` returns the accepted byte count and write completion flag for the initial line, including when the device disconnects or the caller cancels the wait.
+
 ## [0.5.1] - 2026-12-02
 
 - Receiver deadlines and cancellation now apply while waiting for a keepalive to release the receive lease.
