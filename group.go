@@ -58,7 +58,7 @@ func (g *Group) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (
 		return nil, failed("", nil), err
 	}
 	wake := make(chan struct{}, 1)
-	members, err := g.lease(wake, cases, o)
+	members, err := g.lease(ctx, wake, cases, o)
 	if err != nil {
 		g.mu.Unlock()
 		return nil, failed("", nil), err
@@ -106,7 +106,7 @@ func (g *Group) Add(ctx context.Context, s *Session) error {
 		g.members = append(g.members, s)
 		return nil
 	}, func(w *waiter) error {
-		l, err := s.acquire(w.wake)
+		l, err := s.acquire(ctx, w.wake)
 		if err != nil {
 			return err
 		}
@@ -178,10 +178,10 @@ func (g *Group) check(s *Session) error {
 }
 
 // lease takes the input of every member, or of none.
-func (g *Group) lease(wake chan struct{}, cases []Case, o matchOptions) ([]*member, error) {
+func (g *Group) lease(ctx context.Context, wake chan struct{}, cases []Case, o matchOptions) ([]*member, error) {
 	members := make([]*member, 0, len(g.members))
 	for _, s := range g.members {
-		l, err := s.acquire(wake)
+		l, err := s.acquire(ctx, wake)
 		if err != nil {
 			for _, m := range members {
 				m.l.release()

@@ -241,6 +241,12 @@ func TestKeepalive_ReceiverWaits(t *testing.T) {
 		}()
 		time.Sleep(time.Minute)
 		<-heard
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		if _, err := s.Exchange(ctx, "must not send", []expect.Case{lit("prompt", "r1#")}); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 10*time.Millisecond {
+			t.Fatalf("foreground deadline: %v, elapsed %v", err, time.Since(start))
+		}
 		r, err := s.Expect(t.Context(), []expect.Case{lit("prompt", "late r1#")})
 		if err != nil || r.Match != "late r1#" {
 			t.Fatalf("got %q, %v", r.Match, err)

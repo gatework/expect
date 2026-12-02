@@ -1,6 +1,9 @@
 package expect
 
-import "slices"
+import (
+	"context"
+	"slices"
+)
 
 // lease is the exclusive right to consume a session's input. Every
 // receiver holds one while it runs; the receive state of the session
@@ -16,13 +19,16 @@ type lease struct {
 
 // acquire takes the receive slot. Input arrival signals wake; nil makes a
 // private channel. A Group passes one channel shared by its members.
-func (s *Session) acquire(wake chan struct{}) (*lease, error) {
+func (s *Session) acquire(ctx context.Context, wake chan struct{}) (*lease, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	if !s.busy.CompareAndSwap(false, true) && !s.afterKeepalive() {
+	if !s.busy.CompareAndSwap(false, true) && !s.afterKeepalive(ctx) {
 		if s.closed.Load() {
 			return nil, ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		return nil, ErrBusy
 	}
@@ -45,11 +51,11 @@ func (l *lease) release() {
 }
 
 // reacquire takes the receive slot again after release.
-func (l *lease) reacquire() error {
+func (l *lease) reacquire(ctx context.Context) error {
 	if l.held {
 		return nil
 	}
-	n, err := l.s.acquire(l.wake)
+	n, err := l.s.acquire(ctx, l.wake)
 	if err != nil {
 		return err
 	}
