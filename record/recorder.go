@@ -3,6 +3,7 @@ package record
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +46,7 @@ func New(c Config) (*Recorder, error) {
 	}
 	c = c.withDefaults()
 	r := &Recorder{c: c}
-	if !c.Enabled {
+	if !c.Enabled || c.OpenSink != nil {
 		return r, nil
 	}
 	root, err := c.root()
@@ -65,9 +66,9 @@ func New(c Config) (*Recorder, error) {
 func Disabled() *Recorder { return &Recorder{c: Config{}.withDefaults()} }
 
 // Enabled reports whether transcripts are written.
-func (r *Recorder) Enabled() bool { return r.root != "" }
+func (r *Recorder) Enabled() bool { return r.root != "" || r.c.Enabled && r.c.OpenSink != nil }
 
-// Dir returns the transcript root, or "" when disabled.
+// Dir returns the local transcript root, or "" for custom and disabled sinks.
 func (r *Recorder) Dir() string { return r.root }
 
 // Open creates the transcript files of one session. With Required, a file
@@ -78,14 +79,32 @@ func (r *Recorder) Open(m Meta) (*Transcript, error) {
 		return t, nil
 	}
 	start := r.c.Now()
-	dir := filepath.Join(r.root, start.Format(dayLayout))
-	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return t, t.fail(fmt.Errorf("record: create %s: %w", dir, err))
+	var base string
+	if r.c.OpenSink == nil {
+		dir := filepath.Join(r.root, start.Format(dayLayout))
+		if err := os.MkdirAll(dir, dirMode); err != nil {
+			return t, t.fail(fmt.Errorf("record: create %s: %w", dir, err))
+		}
+		base = filepath.Join(dir, fmt.Sprintf("%s_%s_%s", sanitize(m.Label), start.Format(timeLayout), sanitize(m.Session)))
 	}
-	base := filepath.Join(dir, fmt.Sprintf("%s_%s_%s", sanitize(m.Label), start.Format(timeLayout), sanitize(m.Session)))
 	for _, f := range r.c.Formats {
-		if err := t.open(f, base+"."+string(f), m, start, r.c.MaxSizeMB); err != nil {
-			if ferr := t.fail(err); ferr != nil {
+		path := ""
+		var out io.WriteCloser
+		var err error
+		if r.c.OpenSink == nil {
+			path = base + "." + string(f)
+			out, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
+		} else {
+			out, err = r.c.OpenSink(m.Session, m.Label, string(f), start)
+			if err == nil && out == nil {
+				err = errors.New("sink returned no writer")
+			}
+		}
+		if err == nil {
+			err = t.open(f, out, path, m, start, r.c.MaxSizeMB)
+		}
+		if err != nil {
+			if ferr := t.fail(fmt.Errorf("record: %s: %w", f, err)); ferr != nil {
 				return t, errors.Join(ferr, t.Close())
 			}
 		}

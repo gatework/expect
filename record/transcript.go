@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -131,11 +130,7 @@ func (t *Transcript) fail(err error) error {
 	return nil
 }
 
-func (t *Transcript) open(f Format, path string, m Meta, start time.Time, maxMB int) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
-	if err != nil {
-		return fmt.Errorf("record: %s: %w", f, err)
-	}
+func (t *Transcript) open(f Format, file io.WriteCloser, path string, m Meta, start time.Time, maxMB int) error {
 	limit := int64(maxMB) << 20
 	bf := newBufferedFile(file, t.required)
 	switch f {
@@ -152,7 +147,9 @@ func (t *Transcript) open(f Format, path string, m Meta, start time.Time, maxMB 
 		t.cast = c
 	}
 	t.closers = append(t.closers, bf)
-	t.paths = append(t.paths, path)
+	if path != "" {
+		t.paths = append(t.paths, path)
+	}
 	return nil
 }
 

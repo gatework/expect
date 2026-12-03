@@ -3,6 +3,7 @@ package record
 import (
 	"bufio"
 	"errors"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -22,7 +23,7 @@ const (
 // Close. A timer, not a goroutine, schedules the delayed flush.
 type bufferedFile struct {
 	mu     sync.Mutex // guards the fields below; flushes run on a timer goroutine
-	f      *os.File
+	f      io.WriteCloser
 	w      *bufio.Writer
 	timer  *time.Timer
 	armed  bool
@@ -33,7 +34,7 @@ type bufferedFile struct {
 	through bool
 }
 
-func newBufferedFile(f *os.File, through bool) *bufferedFile {
+func newBufferedFile(f io.WriteCloser, through bool) *bufferedFile {
 	return &bufferedFile{f: f, w: bufio.NewWriterSize(f, bufferSize), through: through}
 }
 

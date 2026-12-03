@@ -7,6 +7,10 @@
 //
 //	<Dir>/<YYYY-MM-DD>/<label>_<HHMMSS>_<session>.<format>
 //
+// Config.OpenSink sends the same encoded streams to an application-owned
+// destination. Session recording goes through the normal redaction and size
+// controls. An external destination owns retention and supplies no file paths.
+//
 // Formats:
 //
 //   - log: received (<<) and sent (>>) text, one timestamped line each.

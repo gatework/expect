@@ -3,6 +3,7 @@ package record
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -57,6 +58,10 @@ type Config struct {
 	// EXPECT_RECORD_REQUIRED.
 	Required bool `env:"EXPECT_RECORD_REQUIRED" envDefault:"off"`
 
+	// OpenSink opens a private destination for each configured format of a session.
+	// It may be called concurrently for different sessions. The recorder closes
+	// every successfully opened stream. When set, the destination owns retention.
+	OpenSink func(session, label, format string, started time.Time) (io.WriteCloser, error) `env:"-"`
 	// Logger receives recording failures; nil discards them.
 	Logger *slog.Logger `env:"-"`
 	// Now is the clock; nil uses time.Now.

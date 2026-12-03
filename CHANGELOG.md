@@ -4,6 +4,13 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
+- Applications can set `record.Config.OpenSink` to store redacted log,
+  asciicast and JSONL streams in their own storage. Expect supplies the
+  session ID, label, format and start time, and closes each stream.
+  The application manages retention for its custom destination.
+
 ## [0.6.1] - 2026-12-02
 
 - Concurrent background Pause and Resume calls now honor cancellation while waiting for ownership.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -256,5 +257,43 @@ func TestReadCast_Rejects(t *testing.T) {
 	c, err := record.ReadCast(strings.NewReader(`{"version":2,"width":120,"height":40,"timestamp":1,"title":"r1"}` + "\n\n" + `[0.5, "o", "a\u001b[0m"]` + "\n"))
 	if err != nil || c.Width != 120 || c.Title != "r1" || len(c.Frames) != 1 || c.Frames[0].Data != "a\x1b[0m" || c.Frames[0].At != 500*time.Millisecond {
 		t.Fatalf("got %+v, %v", c, err)
+	}
+}
+
+func TestRecorderCustomSink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	var start time.Time
+	var session, label, format string
+	path := filepath.Join(dir, "capture.txt")
+	c := record.Config{Enabled: true, Required: true, Formats: []record.Format{record.FormatLog}, Now: func() time.Time { return clock },
+		OpenSink: func(id, peer, encoding string, at time.Time) (io.WriteCloser, error) {
+			session, label, format, start = id, peer, encoding, at
+			return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		},
+	}
+	r, err := record.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := r.Open(record.Meta{Session: "42", Label: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Received([]byte("device ready")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Enabled() || r.Dir() != "" || len(tr.Paths()) != 0 || session != "42" || label != "fixture" || format != "log" || !clock.Equal(start) {
+		t.Fatal("custom destination metadata mismatch")
+	}
+	body, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(body), "device ready") {
+		t.Fatalf("read custom sink: %s %v", body, err)
+	}
+	if _, err = r.Open(record.Meta{Session: "43"}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("required open failure: %v", err)
 	}
 }
