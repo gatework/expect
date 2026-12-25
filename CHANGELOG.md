@@ -4,6 +4,87 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
+### Added
+
+- Applications can use `record.Config.OpenSinkContext` to provide a
+  `record.ContextSink` for cancellable transcript I/O. `Recorder.OpenContext`
+  accepts a caller context. `record.Config.SinkTimeout` sets a deadline per
+  operation, and session shutdown interrupts active sink writes.
+
+### Fixed
+
+- Echo synchronization discards stale replies at write admission and respects
+  cancellation while queued. A short response search window cannot hide the echo.
+- Continuing `NoConsume` cases see successive non-overlapping matches in one
+  batch. Relay withholds each match and respects sliding window assertions.
+  `Line` honors required trailing spaces, tabs and NULs.
+- Background waits return independent captures and keep the pending tail on
+  panic or Goexit. A previously observed EOF cannot reset the idle timer.
+- A pacer that exits abnormally after a partial write retires the session.
+- Transport and forwarding errors hide private messages while preserving
+  their causes. When a receiver returns mid-line, forwarding masks text that
+  could be captured once the rest of the line arrives.
+- Text transcripts preserve standalone carriage returns on close and when
+  switching direction.
+- Interact reports failures closing operator input. On Unix,
+  InteractTerminal preserves terminal restoration failures alongside
+  handler errors and skips cooked callbacks if restoring the terminal fails.
+- `Poll` scans one snapshot of queued input and honors cancellation between
+  matches. A busy stream no longer starves background pause requests.
+- Group membership changes honor cancellation while the group is waiting
+  to lease its initial sessions. Interact and Relay share timeout handling
+  with ordinary waits. Closing a Relay source cancels its case handler.
+- Required transcript errors retire an active session, including JSONL
+  event errors. A recorder failure during session opening leaves the
+  caller's transport open.
+- Streaming redaction masks overlapping secret prefixes at EOF and
+  conservatively masks overlong lines when line rules are enabled. Match
+  traces protect fragments whose line context is unavailable.
+- Interact honors configured search windows and match order. Folded line
+  and prefix matching account for Unicode case folds of different widths.
+- Interact shows pending output on takeover and preserves unmatched
+  overflow with output forwarding disabled. Interact and Relay protect
+  incomplete secret fragments at the start of forwarded output.
+- With terminal filtering enabled, Interact and Relay forward the original
+  unconsumed bytes. Later text matches continue parsing control sequences
+  split across the handoff. The pending limit counts control bytes too.
+- `WithOutputLimit(n)` caps `Result.Output` at n bytes. The crossing
+  match is consumed and its handler is skipped.
+- Redacted transcripts keep prompts and replies in order across partial
+  lines and split secrets. Bounded lookahead masks undecided bytes when
+  one side stays silent. Recorded conversations can be replayed with a
+  different secret.
+- `WithCharset` preserves a valid decoded prefix, reports decoder errors
+  and grows the output buffer even when the first character needs more room.
+- Idle deadlines are checked between callbacks. Input queued during a
+  callback takes priority over an idle timeout.
+- Interact and Relay dispatch `FullBuffer`, `EOF` and `Default` cases for
+  peer output. Relay forwards the pending tail once before the handler.
+  Rule changes take effect on the next scan of the same batch.
+- Write cancellation preserves the accepted byte count in `Session.Err`
+  when the transport must close to interrupt the write. A failed send's
+  completion event precedes the close event when it retires the session.
+
+### Performance
+
+- Ordinary command echoes use incremental matching across wrapped lines.
+  Repeated previews share an immutable snapshot of the pending input.
+- Interact and Relay enforce output limits without retaining a cumulative
+  copy of all matched output during long-running sessions.
+- GB18030 receive decoding avoids copying input and decoded output through
+  intermediate buffers.
+- Consuming a short match advances a cursor through pending input. The
+  unread suffix is compacted when an append needs space.
+- Each member stores its selected cases in a contiguous slice per rule
+  group. Simple text matches avoid allocating submatch offsets.
+- Required-literal checks resume on growing input. Line-local regular
+  expressions skip earlier lines when the required text first appears.
+- The read pump coalesces adjacent reads and reuses complete 32 KiB
+  buffers within a single receive lease. Releasing the lease drops the
+  spare buffers.
+
 ## [0.7.0] - 2026-12-03
 
 - Applications can set `record.Config.OpenSink` to store redacted log,

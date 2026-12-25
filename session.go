@@ -1,7 +1,6 @@
 package expect
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -42,24 +41,30 @@ type Session struct {
 	tr  *record.Transcript
 	in  *inbox
 
-	// Receive state, owned by the current receiver (busy set).
-	busy     atomic.Bool
-	rx       []byte    // pending input
-	rxErr    error     // terminal read error, once seen by a receiver
-	version  uint64    // changes whenever rx changes
-	vt       vt.Filter // WithTerminalFilter state across chunks
-	rewrites uint64    // counts consumption and erasures of pending bytes; scans restart
+	receiveMu sync.Mutex // guards receiver
+	receiver  *lease
+
+	// Receive state, owned by the current receiver.
+	pending       vt.Buffer
+	rx            []byte // active view of pending input
+	rxErr         error  // terminal read error, once seen by a receiver
+	rxTrimmed     bool   // a prefix of the stream is no longer pending
+	rxPartialLine bool   // that prefix did not end at LF
+	version       uint64 // changes whenever rx changes
+	rewrites      uint64 // counts consumption and erasures of pending bytes; scans restart
 
 	rules   atomic.Pointer[ruleSet]
 	rulesMu sync.Mutex // serializes SetRules
 
-	writing chan struct{}     // serializes writes and guards enc
-	enc     *encoding.Encoder // WithCharset encoder, or nil
-	dec     *streamDecoder    // WithCharset decoder, owned by the read pump
+	writing      chan struct{}     // serializes writes and guards enc
+	interrupting atomic.Bool       // a canceled writer is closing the transport
+	enc          *encoding.Encoder // WithCharset encoder, or nil
+	dec          *streamDecoder    // WithCharset decoder, owned by the read pump
 
 	diagMu   sync.Mutex // guards the redaction filters and the transcript writes
 	rxFilter *redact.Filter
 	txFilter *redact.Filter
+	dialogue *redact.Duplex // nil when recording is disabled
 	// redactGen changes whenever secrets or rules are added, so copies of
 	// rxFilter held by Interact and Relay can catch up.
 	redactGen atomic.Uint64
@@ -73,7 +78,7 @@ type Session struct {
 	closeOnce      sync.Once
 	finished       chan struct{}
 	closeErr       error
-	pump           sync.WaitGroup
+	pumpDone       chan struct{}
 	life           lifecycle
 	closeTransport func() error
 }
@@ -101,24 +106,32 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 	s := &Session{
 		id: newID(), t: t, o: o, in: newInbox(), writing: make(chan struct{}, 1),
 		closeTransport: sync.OnceValue(t.Close), done: make(chan struct{}), finished: make(chan struct{}),
-		rxFilter: redact.New(""), txFilter: redact.New(""), life: newLifecycle(),
+		pumpDone: make(chan struct{}), rxFilter: redact.New(""), txFilter: redact.New(""), life: newLifecycle(),
+		pending: vt.NewBuffer(o.terminal),
 	}
 	if o.charset != nil {
 		s.enc, s.dec = o.charset.NewEncoder(), newStreamDecoder(o.charset)
 	}
-	s.tr, err = rec.Open(record.Meta{Session: s.id, Label: o.label, Width: o.cols, Height: o.rows})
+	// The scope belongs to the session and lasts until Close.
+	s.scope, s.cancel = context.WithCancel(context.Background())
+	s.tr, err = rec.OpenContext(s.scope, record.Meta{Session: s.id, Label: o.label, Width: o.cols, Height: o.rows})
 	if err != nil {
+		s.cancel()
 		return nil, &ConfigError{Option: "recorder", Reason: "cannot open transcript", Cause: err}
 	}
-	s.log = slog.New(slog.NewMultiHandler(o.logger.Handler(), s.tr.Handler())).With("session", s.id, "label", o.label)
-	s.rules.Store(&ruleSet{before: o.before, after: o.after})
-	s.scope, s.cancel = context.WithCancel(context.Background())
-	s.pump.Go(s.readLoop)
-	if o.keepalive > 0 {
-		s.life.bg.Go(func() { s.keepalive(s.scope, o.keepalive) })
+	if rec.Enabled() {
+		s.dialogue = &redact.Duplex{}
 	}
-	s.logOpened(s.scope)
-	s.emit(s.scope, Event{Op: OpOpen})
+	if err := s.openLog(); err != nil {
+		s.cancel()
+		return nil, &ConfigError{Option: "recorder", Reason: "cannot record session open", Cause: err}
+	}
+	s.rules.Store(&ruleSet{before: o.before, after: o.after})
+	if o.keepalive > 0 {
+		s.life.keepaliveDone = make(chan struct{})
+		go s.keepalive(s.scope, o.keepalive)
+	}
+	go s.readLoop()
 	return s, nil
 }
 
@@ -133,8 +146,9 @@ func (s *Session) Label() string { return s.o.label }
 // recording is off.
 func (s *Session) Transcript() []string { return s.tr.Paths() }
 
-// Close ends the session: it interrupts pending reads, writes and waits,
-// closes the transport, joins the read pump and flushes the transcript.
+// Close interrupts pending reads, writes and waits. It closes the transport,
+// joins the read pump and flushes the transcript. For context-aware transcript
+// destinations, it cancels active writes and gives finalization its own deadlines.
 // It does not wait for handlers to return. Close is idempotent and
 // returns the same error each time.
 func (s *Session) Close() error {
@@ -156,9 +170,9 @@ func (s *Session) Redact(secrets ...string) error {
 	return s.txFilter.AddSecrets(secrets...)
 }
 
-// RedactPattern masks, in every recorded line re matches, its submatches
-// (or the whole match without groups): for example
-// `password (?:cipher|irreversible-cipher) (\S+)`.
+// RedactPattern masks the submatches of re on each LF-delimited line,
+// or the whole match if re has no groups. A partial line can delay
+// transcript output in both directions to preserve conversation order.
 func (s *Session) RedactPattern(re *regexp.Regexp) error {
 	if re == nil {
 		return configError("redact pattern", "nil")
@@ -199,22 +213,44 @@ func (s *Session) String() string { return fmt.Sprintf("expect.Session(%s)", s.i
 // GoString is String.
 func (s *Session) GoString() string { return s.String() }
 
-// startClose lets a retiring writer signal shutdown without joining itself.
+// openLog records the opening events before committing transport ownership.
+func (s *Session) openLog() error {
+	s.log = slog.New(slog.NewMultiHandler(s.o.logger.Handler(), s.tr.Handler())).With("session", s.id, "label", s.o.label)
+	s.logOpened(s.scope)
+	if err := s.emit(s.scope, Event{Op: OpOpen}); err != nil {
+		return s.tr.Close()
+	}
+	return nil
+}
+
 func (s *Session) startClose(cause error) {
+	s.closeAfter(cause, nil)
+}
+
+// closeAfter interrupts I/O immediately. The event that retired the
+// session must reach the transcript and observers before OpClose.
+func (s *Session) closeAfter(cause error, reported <-chan struct{}) {
 	s.closeOnce.Do(func() {
 		start := time.Now()
 		s.end(cause)
 		s.closed.Store(true)
 		close(s.done)
 		s.cancel()
+		s.tr.InterruptWrites()
 		go func() {
 			defer close(s.finished)
 			err := s.closeTransport()
 			s.joinPump(s.scope)
-			s.life.bg.Wait()
-			s.emit(s.scope, Event{Op: OpClose, Duration: time.Since(start), Err: classify(err)})
+			if s.life.keepaliveDone != nil {
+				<-s.life.keepaliveDone
+			}
+			if reported != nil {
+				<-reported
+			}
+			// finishTranscript returns any failure of the close event.
+			_ = s.emit(s.scope, Event{Op: OpClose, Duration: time.Since(start), Err: classify(err)})
 			s.logClosed(s.scope, err)
-			s.closeErr = errors.Join(err, s.finishTranscript())
+			s.closeErr = errors.Join(streamFailure("close transport", err), s.finishTranscript())
 		}()
 	})
 }
@@ -222,42 +258,93 @@ func (s *Session) startClose(cause error) {
 // readLoop is the only reader of the transport. It exits on a read error
 // or when the session closes.
 func (s *Session) readLoop() {
-	buf := make([]byte, readSize)
+	defer close(s.pumpDone)
+	var buf []byte
 	for {
+		if len(buf) == 0 {
+			buf = s.in.buffer()
+		}
 		n, err := s.t.Read(buf)
+		if err != nil && err != io.EOF { //nolint:errorlint // only bare EOF has no private transport details
+			err = streamFailure("read transport", err)
+		}
 		if n > 0 || err != nil && s.dec != nil {
-			p := s.normalize(buf[:n])
-			if s.dec != nil {
-				p = s.dec.decode(p, err != nil)
+			var p []byte
+			p, err = s.decodeInput(buf[:n], err)
+			if s.dec == nil {
+				// The inbox owns this prefix. Normalization may have
+				// shortened it. A decoder supplies its own storage.
+				buf = buf[len(p):]
 			}
-			if rerr := s.recordReceived(p); rerr != nil {
-				s.end(rerr)
-				s.in.fail(rerr)
-				return
-			}
-			s.noteReceived(len(p))
-			if len(p) > 0 && !s.in.put(p, s.done) {
-				s.in.fail(ErrClosed)
+			if !s.receive(p) {
 				return
 			}
 		}
 		if err != nil {
+			if s.interrupting.Load() {
+				// Closing the transport to cancel a write also wakes Read.
+				// Let the writer publish its count and cause first.
+				<-s.done
+			}
 			if s.closed.Load() {
 				err = errors.Join(ErrClosed, err)
 			}
-			s.end(err)
-			s.in.fail(err)
+			s.endInput(err)
 			return
 		}
 	}
 }
 
-// normalize copies p, applying the input filters.
+// endInput publishes the read failure and Done together. A Poll started
+// after Done must see the terminal error on its first snapshot.
+func (s *Session) endInput(err error) {
+	b := s.in
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.err = err
+	s.end(err)
+	b.signal()
+}
+
+// receive records the decoded input before publishing it to a receiver.
+func (s *Session) receive(p []byte) bool {
+	if err := s.record(s.rxFilter, p); err != nil {
+		s.endInput(err)
+		s.startClose(err)
+		return false
+	}
+	s.noteReceived(len(p))
+	if len(p) > 0 && !s.in.put(p, s.done) {
+		s.endInput(ErrClosed)
+		return false
+	}
+	return true
+}
+
+// decodeInput normalizes a read in place and optionally decodes it into
+// separate storage. A decoder error replaces a clean EOF and preserves
+// an independent read failure.
+func (s *Session) decodeInput(p []byte, readErr error) ([]byte, error) {
+	p = s.normalize(p)
+	if s.dec == nil {
+		return p, readErr
+	}
+	decoded, err := s.dec.decode(p, readErr != nil)
+	if err == nil {
+		return decoded, readErr
+	}
+	if readErr != nil && !cleanEOF(readErr) {
+		err = errors.Join(err, readErr)
+	}
+	return decoded, err
+}
+
+// normalize applies the input filters in the read pump's scratch buffer.
 func (s *Session) normalize(p []byte) []byte {
 	if !s.o.stripParity && !s.o.removeNulls {
-		return bytes.Clone(p)
+		return p
 	}
-	out := make([]byte, 0, len(p))
+	out := p[:0]
 	for _, c := range p {
 		if s.o.stripParity {
 			c &= 0x7f
@@ -270,59 +357,31 @@ func (s *Session) normalize(p []byte) []byte {
 	return out
 }
 
-// outputFilter is a copy of the receive filter for one output stream
-// (Interact or Relay output) that follows later Redact calls.
-type outputFilter struct {
-	s   *Session
-	f   *redact.Filter
-	gen uint64
-}
-
-func (s *Session) newOutputFilter() *outputFilter {
-	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-	return &outputFilter{s: s, f: s.rxFilter.Clone(), gen: s.redactGen.Load()}
-}
-
-// Append filters p with the current secrets.
-func (o *outputFilter) Append(p []byte) []byte {
-	o.sync()
-	return o.f.Append(p)
-}
-
-// Finish releases what the filter holds.
-func (o *outputFilter) Finish() []byte {
-	o.sync()
-	return o.f.Finish()
-}
-
-// sync adopts secrets and rules added since the last call.
-func (o *outputFilter) sync() {
-	if o.s.redactGen.Load() == o.gen {
-		return
+func (s *Session) record(f *redact.Filter, p []byte) error {
+	if s.dialogue == nil {
+		return nil
 	}
-	o.s.diagMu.Lock()
-	defer o.s.diagMu.Unlock()
-	o.f.Sync(o.s.rxFilter)
-	o.gen = o.s.redactGen.Load()
-}
-
-func (s *Session) recordReceived(p []byte) error {
 	s.diagMu.Lock()
 	defer s.diagMu.Unlock()
-	return s.tr.Received(s.rxFilter.Append(p))
+	return s.dialogue.Append(f, p, s.recordFiltered)
 }
 
-func (s *Session) recordSent(p []byte) error {
-	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-	return s.tr.Sent(s.txFilter.Append(p))
+// recordFiltered writes a turn while diagMu is held. Either direction
+// may become ready when a partial line is completed.
+func (s *Session) recordFiltered(f *redact.Filter, p []byte) error {
+	if f == s.txFilter {
+		return s.tr.Sent(p)
+	}
+	return s.tr.Received(p)
 }
 
 func (s *Session) finishTranscript() error {
+	if s.dialogue == nil {
+		return s.tr.Close()
+	}
 	s.diagMu.Lock()
 	defer s.diagMu.Unlock()
-	return errors.Join(s.tr.Received(s.rxFilter.Finish()), s.tr.Sent(s.txFilter.Finish()), s.tr.Close())
+	return errors.Join(s.dialogue.Finish(s.recordFiltered), s.tr.Close())
 }
 
 // resolveRecorder returns the configured recorder or the environment
@@ -352,7 +411,7 @@ func (s *Session) scoped(ctx context.Context) (context.Context, context.CancelFu
 
 // closedErr turns an interruption caused by Close into ErrClosed.
 func (s *Session) closedErr(err error) error {
-	if s.closed.Load() && !errors.Is(err, ErrClosed) {
+	if err != nil && s.closed.Load() && !errors.Is(err, ErrClosed) {
 		return errors.Join(ErrClosed, err)
 	}
 	return err

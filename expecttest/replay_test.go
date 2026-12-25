@@ -3,8 +3,10 @@ package expecttest_test
 import (
 	"context"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gatework/expect"
 	"github.com/gatework/expect/expecttest"
@@ -73,6 +75,50 @@ func TestReplay(t *testing.T) {
 	if got != want || got != "show clock\r\n10:00CST\r\n" {
 		t.Fatalf("replayed %q, recorded %q", got, want)
 	}
+}
+
+// Both streams can be waiting for a line ending at the same time. An
+// answer must never appear before the prompt that caused it.
+func TestReplay_InterleavedRedaction(t *testing.T) {
+	t.Parallel()
+	rec, err := record.New(record.Config{
+		Enabled: true, Dir: t.TempDir(), Formats: []record.Format{record.FormatCast},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := []expecttest.Step{
+		expecttest.Hear("start\n"), expecttest.Say("Password: "),
+		expecttest.Hear("s3cret\n"), expecttest.Say("\r\npage --More--"),
+		expecttest.Hear(" "), expecttest.Say(" continued\r\nrouter#"),
+	}
+	run := func(t *testing.T, s *expect.Session, password string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if _, err := s.SendLine(ctx, "start"); err != nil {
+			t.Fatal(err)
+		}
+		r, err := s.Expect(ctx, []expect.Case{
+			{Pattern: expect.Literal("Password: "), Handler: expect.ReplyLineThenContinue(password)},
+			{Pattern: expect.Literal("--More--"), Handler: expect.ReplyThenContinue(" ")},
+			{Pattern: expect.Literal("router#")},
+		}, expect.WithOutput())
+		if err != nil || r.Output != "Password: \r\npage --More-- continued\r\nrouter#" {
+			t.Fatalf("dialogue failed after %d output bytes: %v", len(r.Output), err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, _ := expecttest.Pipe(t, steps, expect.WithRecorder(rec))
+	if err := s.RedactPattern(regexp.MustCompile(`^(s3cret)$`)); err != nil {
+		t.Fatal(err)
+	}
+	run(t, s, "s3cret")
+	replayed, _ := expecttest.Replay(t, s.Transcript()[0])
+	// The recording must accept a different password in the masked turn.
+	run(t, replayed, "changed")
 }
 
 func TestReplaySteps(t *testing.T) {

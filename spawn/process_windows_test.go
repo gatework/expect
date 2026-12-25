@@ -2,6 +2,7 @@ package spawn
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,5 +45,16 @@ func TestStart_ExplicitEnvironment(t *testing.T) {
 	defer p.Close()
 	if _, err := p.Session().Expect(ctx, []expect.Case{{Pattern: expect.Literal("leftright")}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStart_RejectsOversizedWindow(t *testing.T) {
+	t.Parallel()
+	p, err := Start(t.Context(), "unused", nil, WithSize(0x8000, 80), WithSessionOptions(expect.WithoutRecording()))
+	if p != nil {
+		_ = p.Close()
+	}
+	if _, ok := errors.AsType[*expect.ConfigError](err); !ok {
+		t.Fatalf("Start=%v", err)
 	}
 }

@@ -29,8 +29,10 @@ func TestFilter(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var f Filter
-			got, rewrote := f.Append([]byte(tt.buf), []byte(tt.in))
+			b := NewBuffer(true)
+			b.Append([]byte(tt.buf))
+			rewrote := b.Append([]byte(tt.in))
+			got := b.Bytes(false)
 			if string(got) != tt.want || rewrote != tt.rewrote {
 				t.Fatalf("got %q rewrote %v, want %q %v", got, rewrote, tt.want, tt.rewrote)
 			}
@@ -45,19 +47,34 @@ func FuzzFilterChunks(f *testing.F) {
 	f.Add([]byte("\x1b[1;32mr1\x1b[0m# --More-- \b\b\b  \b\b\x1b]0;t\x07ok\x1b[3D"), uint8(3))
 	f.Add([]byte("  ---- More ----\x1b[16D                \x1b[16Dx"), uint8(1))
 	f.Fuzz(func(t *testing.T, data []byte, step uint8) {
-		var whole Filter
-		want, _ := whole.Append(nil, data)
-		var split Filter
-		var got []byte
+		whole := NewBuffer(true)
+		whole.Append(data)
+		want := whole.Bytes(false)
+		split := NewBuffer(true)
 		n := int(step)%7 + 1
 		for at := 0; at < len(data); at += n {
-			got, _ = split.Append(got, data[at:min(at+n, len(data))])
+			split.Append(data[at:min(at+n, len(data))])
 		}
-		if !bytes.Equal(got, want) {
+		if got := split.Bytes(false); !bytes.Equal(got, want) {
 			t.Fatalf("split %d: %q, whole %q", n, got, want)
+		}
+		if !bytes.Equal(split.Bytes(true), data) {
+			t.Fatal("raw bytes changed")
 		}
 		if bytes.ContainsAny(want, "\x1b\b") {
 			t.Fatalf("control byte left in %q", want)
+		}
+		if len(want) > 0 {
+			at := 1 + int(step)%len(want)
+			if last := split.Consume(at, false); last != want[at-1] || !bytes.Equal(split.Bytes(false), want[at:]) {
+				t.Fatal("terminal consumption lost its position in the raw stream")
+			}
+		}
+		if split.Len() > 0 {
+			split.Consume(split.Len(), true)
+		}
+		if len(split.Bytes(false)) != 0 || split.Len() != 0 {
+			t.Fatal("complete raw consumption left input pending")
 		}
 	})
 }

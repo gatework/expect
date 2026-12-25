@@ -17,7 +17,9 @@ if err != nil {
 	return err
 }
 defer s.Close()
-_ = s.Redact(password) // masked in transcripts and interactive output
+if err := s.Redact(password); err != nil {
+	return err
+}
 
 r, err := s.Expect(ctx, []expect.Case{
 	{Name: "password", Pattern: expect.Literal("Password:"), Handler: expect.Then(expect.ReplyLine(password))},
@@ -47,6 +49,11 @@ r, err := s.Exchange(ctx, "show version", []expect.Case{pager, prompt},
 	expect.WithOutputLimit(64<<20))     // r.Output: the command's output, pagers omitted
 ```
 
+Use `WithEcho()` when the device reliably echoes commands. Echo synchronization
+discards pending input at write admission, including late replies that arrived
+while the command waited for another writer. `WithSearchWindow` limits response
+matching only. Never pass a password as a command to be echoed.
+
 When a wait fails, the session logger gets one Info line with the cases,
 the pending size, the device's silence and the transcript to open;
 `WithMatchTrace(n)` adds a redacted tail of what the device sent. A
@@ -60,6 +67,15 @@ Every session is recorded by default under `~/.local/share/gatework/expect/<date
 `asciinema play`); `jsonl` adds one event per match, send and close. Secrets
 registered with `Redact` and `RedactPattern` are masked.
 
+Register secrets before sending or receiving them. The log and cast keep
+prompts and replies in order, even when a line rule needs more input to
+decide what to mask. A partial line can delay both streams until a newline
+or session close. When the lookahead limit is reached, the recorder masks
+undecided bytes conservatively. When Interact or Relay returns a live stream
+mid-line, line rules may mask more text than they would on a completed line.
+Use `errors.Is` and `errors.As` to inspect wrapped I/O errors without logging
+private driver messages. See [recording details](docs/design.md#录像).
+
 | Setting | Variable | Default |
 | --- | --- | --- |
 | on/off | `EXPECT_RECORD` | `on` |
@@ -69,8 +85,14 @@ registered with `Redact` and `RedactPattern` are masked.
 | retention | `EXPECT_RECORD_MAX_AGE` | `720h` |
 | fail session on recording error | `EXPECT_RECORD_REQUIRED` | `off` |
 
-Explicit options win over the environment: `expect.WithRecorder(r)` with a
-`record.Config`, or `expect.WithoutRecording()`.
+Use `expect.WithRecorder(r)` with a `record.Config` or
+`expect.WithoutRecording()` to override the environment.
+
+For application-owned storage, `record.Config.OpenSinkContext` supplies a
+`record.ContextSink` per format. Honor the context in the opener and sink
+methods. `SinkTimeout` defaults to five seconds per open, write, or close.
+The recorder applies backpressure while writing. `OpenSink` destinations
+manage their own I/O deadlines.
 
 ## Capabilities
 

@@ -7,6 +7,7 @@ import (
 	"regexp/syntax"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gatework/expect/internal/scan"
 )
@@ -24,9 +25,10 @@ const (
 	patternTimeout
 	patternDefault
 	patternFullBuffer
+	patternEcho // private to Exchange
 )
 
-var kindNames = [...]string{"unset", "literal", "line", "regexp", "glob", "all", "eof", "timeout", "default", "full_buffer"}
+var kindNames = [...]string{"unset", "literal", "line", "regexp", "glob", "all", "eof", "timeout", "default", "full_buffer", "echo"}
 
 // Pattern is an immutable text pattern (literal, line, regular expression,
 // glob or conjunction) or an event (EOF, Timeout, Default, FullBuffer).
@@ -49,7 +51,8 @@ func Literal(text string) Pattern {
 
 // Line matches text as the final line received: it starts the buffer or
 // follows CR or LF, and only spaces, tabs or NULs follow it. It suits a
-// prompt that must be the last thing the peer sent.
+// prompt that must be the last thing the peer sent. Any trailing padding
+// in text is required. Additional padding is included in the match.
 func Line(text string) Pattern {
 	p := Pattern{kind: patternLine, text: text}
 	return p.build()
@@ -161,7 +164,7 @@ func (p Pattern) String() string {
 		return fmt.Sprintf("expect.Pattern(%s, %d bytes)", p.kindName(), len(p.text))
 	case patternAll:
 		return fmt.Sprintf("expect.Pattern(all, %d parts)", len(p.parts))
-	case patternUnset, patternRegexp, patternEOF, patternTimeout, patternDefault, patternFullBuffer:
+	case patternUnset, patternRegexp, patternEcho, patternEOF, patternTimeout, patternDefault, patternFullBuffer:
 	}
 	return "expect.Pattern(" + p.kindName() + ")"
 }
@@ -173,7 +176,7 @@ func (p Pattern) kindName() string { return kindNames[p.kind] }
 
 func (p Pattern) isText() bool {
 	switch p.kind {
-	case patternLiteral, patternLine, patternRegexp, patternGlob, patternAll:
+	case patternLiteral, patternLine, patternRegexp, patternGlob, patternAll, patternEcho:
 		return true
 	case patternUnset, patternEOF, patternTimeout, patternDefault, patternFullBuffer:
 	}
@@ -209,9 +212,13 @@ func (p Pattern) build() Pattern {
 		}
 	case patternAll:
 		p.m, err = p.buildAll()
-	case patternUnset, patternRegexp, patternEOF, patternTimeout, patternDefault, patternFullBuffer:
+	case patternUnset, patternRegexp, patternEcho, patternEOF, patternTimeout, patternDefault, patternFullBuffer:
 	}
-	if err != nil && !errors.Is(err, ErrInvalidPattern) && !errors.Is(err, ErrEmptyMatch) {
+	// Regexp syntax errors include the offending input, even for
+	// translated globs and case-folded binary literals.
+	if se, ok := errors.AsType[*syntax.Error](err); ok {
+		err = &CompileError{Code: se.Code}
+	} else if err != nil && !errors.Is(err, ErrInvalidPattern) && !errors.Is(err, ErrEmptyMatch) {
 		err = fmt.Errorf("%w: %s: %w", ErrInvalidPattern, p.kindName(), err)
 	}
 	p.err = err
@@ -222,7 +229,8 @@ func (p Pattern) build() Pattern {
 // classic prompt glob ("*#", "*router>"), and returns the text.
 func starLiteral(glob string) (string, bool) {
 	rest := strings.TrimLeft(glob, "*")
-	if len(rest) == len(glob) || rest == "" || strings.ContainsAny(rest, `*?[\`) {
+	if len(rest) == len(glob) || rest == "" || strings.ContainsAny(rest, `*?[\`) ||
+		!utf8.ValidString(rest) || strings.ContainsRune(rest, utf8.RuneError) {
 		return "", false
 	}
 	return rest, true

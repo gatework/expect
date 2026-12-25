@@ -2,18 +2,15 @@
 // line-oriented reader needs, so patterns written against plain text match
 // what network devices print.
 //
-// A Filter strips control sequences: CSI (ESC [ ... final), OSC, DCS, SOS,
+// Terminal filtering strips CSI (ESC [ ... final), OSC, DCS, SOS,
 // PM and APC strings (terminated by BEL or ST), and other ESC sequences.
 // It approximates the cursor movement devices use to erase a pager prompt
 // or redraw a scrolled command line: backspace and CSI n D (cursor left)
 // erase the characters before them on the current line. Carriage returns,
 // line feeds and tabs pass through.
 //
-// Bytes arrive in chunks; a sequence split across chunks is removed as if
-// it had arrived whole. Erasure reaches back into the buffer the caller
-// passes, never past a line feed, so it covers text not yet consumed.
-//
-// A Filter is not safe for concurrent use; its owner serializes calls.
+// A sequence split across chunks is removed as if it had arrived whole.
+// Erasure reaches back through pending text to the previous line feed.
 package vt
 
 import "unicode/utf8"
@@ -35,23 +32,30 @@ const (
 	strEsc         // ESC inside a string, maybe ST
 )
 
-// Filter is a streaming control-sequence filter. The zero value is ready.
-type Filter struct {
+// filter carries the parser state between chunks.
+type filter struct {
 	st    state
 	param int  // CSI numeric parameter, saturating
 	plain bool // the CSI parameters are digits only
 }
 
-// Append filters p and appends the result to buf, erasing characters of
-// buf as backspaces and cursor-left sequences require. It reports whether
-// bytes already in buf were erased, so incremental searches over buf must
-// restart.
-func (f *Filter) Append(buf, p []byte) ([]byte, bool) {
-	out := sink{buf: buf, floor: len(buf)}
-	for _, c := range p {
+func (f *filter) append(w *byteWindow, p []byte, spans *retainedSpans, start uint64) bool {
+	out := sink{window: w, floor: len(w.bytes()), spans: spans}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
 		switch f.st {
 		case ground:
-			f.ground(&out, c)
+			end := i + groundRun(p[i:])
+			out.write(p[i:end], start+uint64(i))
+			if end == len(p) {
+				return out.rewrote
+			}
+			i = end
+			if p[i] == esc {
+				f.st = escape
+			} else {
+				out.erase(1)
+			}
 		case escape:
 			f.escape(c)
 		case escInter:
@@ -64,24 +68,20 @@ func (f *Filter) Append(buf, p []byte) ([]byte, bool) {
 			f.str(c)
 		}
 	}
-	return out.buf, out.rewrote
+	return out.rewrote
 }
 
-// Reset forgets a sequence in progress.
-func (f *Filter) Reset() { *f = Filter{} }
-
-func (f *Filter) ground(out *sink, c byte) {
-	switch c {
-	case esc:
-		f.st = escape
-	case bs:
-		out.erase(1)
-	default:
-		out.buf = append(out.buf, c)
+// groundRun returns the bytes preceding the next escape or backspace.
+func groundRun(p []byte) int {
+	for i, c := range p {
+		if c == esc || c == bs {
+			return i
+		}
 	}
+	return len(p)
 }
 
-func (f *Filter) escape(c byte) {
+func (f *filter) escape(c byte) {
 	switch {
 	case c == '[':
 		f.st, f.param, f.plain = csi, 0, true
@@ -96,7 +96,7 @@ func (f *Filter) escape(c byte) {
 	}
 }
 
-func (f *Filter) csi(out *sink, c byte) {
+func (f *filter) csi(out *sink, c byte) {
 	switch {
 	case c >= '0' && c <= '9':
 		if f.param < maxCount {
@@ -115,7 +115,7 @@ func (f *Filter) csi(out *sink, c byte) {
 }
 
 // str skips a string sequence up to BEL or ST (ESC \).
-func (f *Filter) str(c byte) {
+func (f *filter) str(c byte) {
 	switch {
 	case f.st == strEsc && c == '\\':
 		f.st = ground
@@ -133,18 +133,32 @@ const maxCount = 1e4
 
 // sink is the buffer one Append writes to.
 type sink struct {
-	buf     []byte
-	floor   int // len(buf) before Append, lowered by erasure
+	window  *byteWindow
+	floor   int // visible size before Append, lowered by erasure
 	rewrote bool
+	spans   *retainedSpans
+}
+
+func (s *sink) write(p []byte, start uint64) {
+	if len(p) == 0 {
+		return
+	}
+	s.window.grow(len(p))
+	s.window.data = append(s.window.data, p...)
+	s.spans.append(start, len(p))
 }
 
 // erase removes up to n runes before the cursor on the current line.
 func (s *sink) erase(n int) {
-	for ; n > 0 && len(s.buf) > 0 && s.buf[len(s.buf)-1] != '\n'; n-- {
-		_, size := utf8.DecodeLastRune(s.buf)
-		s.buf = s.buf[:len(s.buf)-size]
-		if len(s.buf) < s.floor {
-			s.floor, s.rewrote = len(s.buf), true
-		}
+	before := s.window.bytes()
+	after := before
+	for ; n > 0 && len(after) > 0 && after[len(after)-1] != '\n'; n-- {
+		_, size := utf8.DecodeLastRune(after)
+		after = after[:len(after)-size]
+	}
+	s.window.data = s.window.data[:s.window.head+len(after)]
+	s.spans.erase(len(before) - len(after))
+	if len(after) < s.floor {
+		s.floor, s.rewrote = len(after), true
 	}
 }

@@ -3,6 +3,7 @@ package expect
 import (
 	"errors"
 	"slices"
+	"unicode/utf8"
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/transform"
@@ -22,32 +23,41 @@ func newStreamDecoder(enc encoding.Encoding) *streamDecoder {
 	return d
 }
 
-// decode returns p as UTF-8; final flushes a held partial character,
-// which becomes U+FFFD.
-func (d *streamDecoder) decode(p []byte, final bool) []byte {
+// decode returns the UTF-8 prefix even when the decoder rejects the
+// following bytes. Only an incomplete non-final input may be retried.
+func (d *streamDecoder) decode(p []byte, final bool) ([]byte, error) {
 	src := p
 	if len(d.carry) > 0 {
 		src = slices.Concat(d.carry, p)
 		d.carry = nil
 	}
-	dst := make([]byte, 2*len(src)+utf8Max)
-	var out []byte
+	dst := make([]byte, 2*len(src)+utf8.UTFMax)
+	written := 0
 	for {
-		nDst, nSrc, err := d.t.Transform(dst, src, final)
-		out = append(out, dst[:nDst]...)
+		nDst, nSrc, err := d.t.Transform(dst[written:], src, final)
+		written += nDst
 		src = src[nSrc:]
 		switch {
 		case errors.Is(err, transform.ErrShortDst):
+			// A transformer can need more space before its first rune.
+			dst = slices.Grow(dst, 1)
+			dst = dst[:cap(dst)]
 			continue
-		case errors.Is(err, transform.ErrShortSrc):
-			d.carry = append([]byte(nil), src...)
+		case !final && errors.Is(err, transform.ErrShortSrc):
+			d.carry = slices.Clone(src)
+		case err != nil:
+			return dst[:written], &decodeError{err}
 		}
-		return out
+		return dst[:written], nil
 	}
 }
 
-// utf8Max is the longest UTF-8 encoding of one character.
-const utf8Max = 4
+// A caller-supplied decoder may include input bytes in its error.
+type decodeError struct{ cause error }
+
+func (e *decodeError) Error() string    { return "expect: cannot decode peer input" }
+func (e *decodeError) GoString() string { return e.Error() }
+func (e *decodeError) Unwrap() error    { return e.cause }
 
 // encodeText converts UTF-8 text to the session charset; without one it
 // returns the bytes unchanged.

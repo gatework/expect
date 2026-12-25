@@ -1,6 +1,7 @@
 package expect_test
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -76,6 +77,79 @@ func TestTerminalFilter_InteractRaw(t *testing.T) {
 	}
 	if got := out.String(); got != "\x1b[1mr1#\x1b[0m" {
 		t.Fatalf("operator saw %q", got)
+	}
+}
+
+func TestTerminalFilter_RawHandoff(t *testing.T) {
+	t.Parallel()
+	for _, relay := range []bool{false, true} {
+		name := "interact"
+		if relay {
+			name = "relay"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, peer := pipe(t, expect.WithTerminalFilter())
+			const suffix = "\x1b[31mreporX\bt\x1b[0m\n"
+			peer.say("\x1b[32mready>" + suffix)
+			if r, err := s.Expect(t.Context(), []expect.Case{lit("ready", "ready>")}); err != nil || r.Before != "" {
+				t.Fatalf("first match: before=%q err=%v", r.Before, err)
+			}
+			var out bytes.Buffer
+			cases := []expect.Case{lit("newline", "\n")}
+			if err := forwardPending(t.Context(), s, &out, cases, relay); err != nil || out.String() != suffix {
+				t.Fatalf("handed off %q, want %q, err=%v", out.String(), suffix, err)
+			}
+		})
+	}
+}
+
+func TestTerminalFilter_FilteredHandoff(t *testing.T) {
+	t.Parallel()
+	s, peer := pipe(t, expect.WithTerminalFilter())
+	const prefix = "ready>\x1b["
+	peer.say(prefix)
+	var out bytes.Buffer
+	if err := forwardPending(t.Context(), s, &out, []expect.Case{lit("escape start", prefix)}, false); err != nil || out.String() != prefix {
+		t.Fatalf("raw phase forwarded %q, err=%v", out.String(), err)
+	}
+	peer.say("31mvalue\x1b[0m\n")
+	if r, err := s.Expect(t.Context(), []expect.Case{lit("value", "value")}); err != nil || r.Before != "" {
+		t.Fatalf("filtered phase returned before=%q err=%v", r.Before, err)
+	}
+}
+
+func TestTerminalFilter_BufferLimitCountsRawInput(t *testing.T) {
+	t.Parallel()
+	for _, discard := range []bool{false, true} {
+		name := "retain"
+		if discard {
+			name = "full buffer case"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, peer := pipe(t, expect.WithTerminalFilter(), expect.WithBufferLimit(8))
+				const control = "\x1b]0;window title\x07"
+				peer.say(control)
+				synctest.Wait()
+				if r, err := s.Poll(t.Context(), nil); !errors.Is(err, expect.ErrBufferLimit) || r.Before != "" {
+					t.Fatalf("pending terminal text %q, err=%v", r.Before, err)
+				}
+				want := control + "end\n"
+				if discard {
+					if _, err := s.Poll(t.Context(), []expect.Case{{Pattern: expect.FullBuffer()}}); err != nil {
+						t.Fatal(err)
+					}
+					want = "end\n"
+				}
+				peer.say("end\n")
+				var out bytes.Buffer
+				if err := forwardPending(t.Context(), s, &out, []expect.Case{lit("end", "end\n")}, false); err != nil || out.String() != want {
+					t.Fatalf("got %q, want %q, err=%v", out.String(), want, err)
+				}
+			})
+		})
 	}
 }
 

@@ -1,7 +1,5 @@
-// Command dialogue logs in to a simulated router, answers a pager and a
-// confirmation, and prints where the transcript was recorded. Run it with
-// EXPECT_RECORD=off to skip recording, or EXPECT_RECORD_DIR=/tmp/x to
-// choose the directory.
+// Command dialogue logs in to a simulated router and answers a
+// confirmation. The example disables session recording.
 package main
 
 import (
@@ -25,9 +23,10 @@ func main() {
 
 func run() error {
 	local, remote := net.Pipe()
+	defer local.Close()
 	go router(remote)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	s, err := expect.NewSession(local, expect.WithLineEnding("\r"), expect.WithLabel("lab-router"), expect.WithLogger(logger))
+	s, err := expect.NewSession(local, expect.WithLineEnding("\r"), expect.WithLabel("lab-router"), expect.WithLogger(logger), expect.WithoutRecording())
 	if err != nil {
 		return err
 	}
@@ -53,14 +52,7 @@ func run() error {
 		return err
 	}
 	fmt.Printf("device said: %q\n", r.Output)
-	paths := s.Transcript()
-	if err := s.Close(); err != nil {
-		return err
-	}
-	for _, p := range paths {
-		fmt.Println("transcript:", p)
-	}
-	return nil
+	return s.Close()
 }
 
 // router plays a device: login, then "write memory" with a confirmation.

@@ -77,7 +77,6 @@ type Result struct {
 	// wait consumed, in order, across the cases that continued.
 	Output   string
 	Captures []Capture
-	groups   []int
 }
 
 // Buffer returns Before followed by Match.
@@ -94,12 +93,17 @@ func (r Result) Capture(name string) (Capture, bool) {
 }
 
 // Indices returns the half-open offsets of a group within Buffer(); group
-// 0 is the whole match.
+// 0 is the whole text match. Events and streaming chunks have no groups.
 func (r Result) Indices(group int) (int, int, bool) {
-	if group < 0 || 2*group+1 >= len(r.groups) || r.groups[2*group] < 0 {
-		return -1, -1, false
+	if group == 0 && r.End > r.Start && r.Scope != ScopeStream {
+		return r.Start, r.End, true
 	}
-	return r.groups[2*group], r.groups[2*group+1], true
+	if group > 0 && group <= len(r.Captures) {
+		if c := r.Captures[group-1]; c.Matched {
+			return c.Start, c.End, true
+		}
+	}
+	return -1, -1, false
 }
 
 // String prints metadata only.

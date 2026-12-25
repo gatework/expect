@@ -53,7 +53,9 @@ func WithTimeout(d time.Duration) MatchOption {
 }
 
 // WithIdleTimeout fails the wait with ErrIdleTimeout when no input arrives
-// for d; zero disables it. It catches a device that stalls mid-output.
+// for d. Handler time counts. Continue resets only the relative timer.
+// Input already queued when the idle timer fires takes priority.
+// Zero disables the idle timer.
 func WithIdleTimeout(d time.Duration) MatchOption {
 	return func(o *matchOptions) error {
 		if d < 0 {
@@ -99,8 +101,11 @@ func WithStreamingFallback(handler Handler) MatchOption {
 	}
 }
 
-// WithSearchWindow restricts every text search to the last
-// n bytes of pending input; the window start counts as the start of text.
+// WithSearchWindow restricts text searches to the last n bytes of pending
+// input. Exchange applies it to response cases and rules only. Echo
+// synchronization searches all pending input after write admission.
+// Regexp assertions see the window as the start of text. Line
+// still requires the start of pending input or a preceding CR or LF.
 // Prompts and questions sit at the end of the output, so a window of a few
 // KiB keeps prompt detection linear on multi-megabyte outputs whose
 // patterns cannot resume line by line. Zero searches everything.
@@ -119,6 +124,7 @@ func WithSearchWindow(n int) MatchOption {
 // pagers) followed by the returning case. Before and Match of the
 // returning case then share Output's memory. Bytes handed to
 // WithStreamingFallback are not collected. Exchange always collects.
+// Interact and Relay return no Result and do not retain cumulative output.
 func WithOutput() MatchOption {
 	return func(o *matchOptions) error {
 		o.output = true
@@ -126,10 +132,10 @@ func WithOutput() MatchOption {
 	}
 }
 
-// WithOutputLimit is WithOutput that fails the wait with ErrOutputLimit
-// once more than n bytes were collected, as soon as the match that
-// crosses it is consumed and before its handler runs. Zero means no
-// limit.
+// WithOutputLimit collects up to n bytes in Result.Output. The match
+// that would exceed the limit is consumed and the wait returns
+// ErrOutputLimit before calling its handler. Zero means no limit.
+// Interact and Relay enforce the same limit without storing the output.
 func WithOutputLimit(n int) MatchOption {
 	return func(o *matchOptions) error {
 		if n < 0 {

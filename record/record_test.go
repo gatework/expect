@@ -57,6 +57,17 @@ func TestParseConfig(t *testing.T) {
 	}
 }
 
+func TestNew_SizeOverflow(t *testing.T) {
+	t.Parallel()
+	mb := int64(1) << 43
+	if int64(int(mb)) != mb {
+		t.Skip("size cannot be represented on this platform")
+	}
+	if _, err := record.New(record.Config{MaxSizeMB: int(mb)}); !errors.Is(err, record.ErrConfig) {
+		t.Fatalf("overflowing size: %v", err)
+	}
+}
+
 func TestNew_DefaultDir(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -295,5 +306,54 @@ func TestRecorderCustomSink(t *testing.T) {
 	}
 	if _, err = r.Open(record.Meta{Session: "43"}); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("required open failure: %v", err)
+	}
+}
+
+type failedSink struct{ writeErr, closeErr error }
+
+func (s failedSink) Write([]byte) (int, error) { return 0, s.writeErr }
+func (s failedSink) Close() error              { return s.closeErr }
+
+func TestOpenSink_Errors(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{"open", "write", "close"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			cause := errors.New("private destination details")
+			for _, required := range []bool{false, true} {
+				var logs strings.Builder
+				r, err := record.New(record.Config{
+					Enabled: true, Required: required, Formats: []record.Format{record.FormatLog},
+					Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+					OpenSink: func(_, _, _ string, _ time.Time) (io.WriteCloser, error) {
+						switch op {
+						case "open":
+							return nil, cause
+						case "write":
+							return failedSink{writeErr: cause}, nil
+						default:
+							return failedSink{closeErr: cause}, nil
+						}
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr, err := r.Open(record.Meta{})
+				if err == nil {
+					if op == "write" {
+						err = tr.Received([]byte(strings.Repeat("x", 128<<10)))
+					}
+					err = errors.Join(err, tr.Close())
+				}
+				if required {
+					if !errors.Is(err, cause) || strings.Contains(err.Error(), cause.Error()) || logs.Len() != 0 {
+						t.Errorf("required: err=%v logs=%q", err, logs.String())
+					}
+				} else if err != nil || strings.Count(logs.String(), "level=WARN") != 1 || strings.Contains(logs.String(), cause.Error()) {
+					t.Errorf("optional: err=%v logs=%q", err, logs.String())
+				}
+			}
+		})
 	}
 }

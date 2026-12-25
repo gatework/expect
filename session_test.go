@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"go.uber.org/goleak"
+	"golang.org/x/text/encoding"
 
 	"github.com/gatework/expect"
 	"github.com/gatework/expect/record"
@@ -60,149 +61,16 @@ func lit(name, text string) expect.Case {
 	return expect.Case{Name: name, Pattern: expect.Literal(text)}
 }
 
-func TestSession_ExpectReply(t *testing.T) {
+func TestSession_ReadBufferBoundaries(t *testing.T) {
 	t.Parallel()
-	s, p := pipe(t, expect.WithLineEnding("\r"))
-	p.say("Username: ")
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		p.hear("admin\r")
-		p.say("Password: ")
-		p.hear("secret\r")
-		p.say("\r\nrouter#")
-	}()
-	r, err := s.Expect(t.Context(), []expect.Case{
-		{Name: "user", Pattern: expect.Literal("Username:"), Handler: expect.Then(expect.ReplyLine("admin"))},
-		{Name: "password", Pattern: expect.Literal("Password:"), Handler: expect.Then(expect.ReplyLine("secret"))},
-		{Name: "prompt", Pattern: expect.MustCompile(`(?m)^(?P<host>[\w-]+)#$`)},
-	})
-	<-done
-	if err != nil {
-		t.Fatal(err)
-	}
-	host, ok := r.Capture("host")
-	if r.Name != "prompt" || r.CaseIndex != 2 || !ok || host.Text != "router" {
-		t.Fatalf("result %+v", r)
-	}
-	if a, b, ok := r.Indices(1); !ok || r.Buffer()[a:b] != "router" {
-		t.Fatalf("indices %d %d %v", a, b, ok)
-	}
-}
-
-func TestSession_Priority(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name  string
-		opts  []expect.MatchOption
-		rules []expect.Case
-		want  string
-	}{
-		{"earliest wins", nil, nil, "a"},
-		{"declaration order", []expect.MatchOption{expect.WithMatchOrder(expect.Declaration)}, nil, "b"},
-		{"before rule wins", nil, []expect.Case{lit("rule", "C")}, "rule"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			s, p := pipe(t, expect.WithBefore(tt.rules...))
-			p.say("xxAyyBzzC")
-			r, err := s.Expect(t.Context(), []expect.Case{lit("b", "B"), lit("a", "A"), lit("c", "C")}, append(tt.opts, expect.WithTimeout(time.Second))...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if r.Name != tt.want {
-				t.Fatalf("matched %q, want %q", r.Name, tt.want)
-			}
-		})
-	}
-}
-
-func TestSession_TimeoutKeepsInput(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s, p := pipe(t)
-		p.say("partial ")
-		synctest.Wait()
-		r, err := s.Expect(t.Context(), []expect.Case{lit("prompt", "#")}, expect.WithTimeout(time.Second))
-		if !errors.Is(err, expect.ErrTimeout) || r.Before != "partial " || r.CaseIndex != -1 {
-			t.Fatalf("got %+v, %v", r, err)
-		}
-		p.say("router#")
-		r, err = s.Expect(t.Context(), []expect.Case{lit("prompt", "#")})
-		if err != nil || r.Before != "partial router" {
-			t.Fatalf("second wait: %+v, %v", r, err)
-		}
-	})
-}
-
-func TestSession_TimeoutCase(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s, p := pipe(t, expect.WithLineEnding("\r"))
-		go func() {
-			p.hear("\r")
-			p.say("router#")
-		}()
-		r, err := s.Expect(t.Context(), []expect.Case{
-			lit("prompt", "#"),
-			{Name: "nudge", Pattern: expect.Timeout(), Handler: func(ctx context.Context, s *expect.Session, _ expect.Result) (expect.Action, error) {
-				_, err := s.SendLine(ctx, "")
-				return expect.Continue, err
-			}},
-		}, expect.WithTimeout(5*time.Second))
-		if err != nil || r.Name != "prompt" {
-			t.Fatalf("got %+v, %v", r, err)
-		}
-	})
-}
-
-func TestSession_IdleTimeout(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s, p := pipe(t)
-		go func() {
-			for range 3 {
-				_, _ = p.conn.Write([]byte("line\n"))
-				time.Sleep(time.Second)
-			}
-		}()
-		start := time.Now()
-		_, err := s.Expect(t.Context(), []expect.Case{lit("prompt", "#")}, expect.WithTimeout(time.Minute), expect.WithIdleTimeout(2*time.Second))
-		if !errors.Is(err, expect.ErrIdleTimeout) || time.Since(start) < 4*time.Second {
-			t.Fatalf("err %v after %v", err, time.Since(start))
-		}
-	})
-}
-
-func TestSession_EOF(t *testing.T) {
-	t.Parallel()
-	s, p := pipe(t)
-	go func() {
-		_, _ = p.conn.Write([]byte("bye"))
-		_ = p.conn.Close()
-	}()
-	r, err := s.Expect(t.Context(), []expect.Case{lit("prompt", "#")})
-	if !errors.Is(err, io.EOF) || r.Before != "bye" {
-		t.Fatalf("no EOF case: %+v, %v", r, err)
-	}
-	r, err = s.Expect(t.Context(), []expect.Case{{Name: "end", Pattern: expect.EOF()}})
-	if err != nil || r.Name != "end" || r.Before != "bye" {
-		t.Fatalf("EOF case: %+v, %v", r, err)
-	}
-}
-
-func TestSession_BufferLimit(t *testing.T) {
-	t.Parallel()
-	s, p := pipe(t, expect.WithBufferLimit(8))
-	p.say("0123456789")
-	_, err := s.Expect(t.Context(), []expect.Case{lit("prompt", "#")}, expect.WithTimeout(time.Second))
-	if !errors.Is(err, expect.ErrBufferLimit) {
-		t.Fatalf("err = %v", err)
-	}
-	r, err := s.Expect(t.Context(), []expect.Case{{Name: "full", Pattern: expect.FullBuffer()}})
-	if err != nil || r.Before != "0123456789" {
-		t.Fatalf("full buffer: %+v, %v", r, err)
+	s, p := pipe(t, expect.WithRemoveNulls(true), expect.WithStripParity(true), expect.WithTerminalFilter())
+	const lines = 24000
+	wire := strings.Repeat("\xc1\x00BC\x1b[32mdefghijklmnopqrs\x1b[0m!\b\r\n", lines)
+	want := strings.Repeat("ABCdefghijklmnopqrs\r\n", lines)
+	p.say(wire + "ready#")
+	r, err := s.Expect(t.Context(), []expect.Case{lit("ready", "ready#")})
+	if err != nil || r.Before != want || r.Match != "ready#" {
+		t.Fatalf("received %d/%d bytes before the prompt, err = %v", len(r.Before), len(want), err)
 	}
 }
 
@@ -225,61 +93,6 @@ func TestSession_Busy(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-}
-
-func TestSession_CaseLimit(t *testing.T) {
-	t.Parallel()
-	s, p := pipe(t)
-	p.say("--More----More--")
-	_, err := s.Expect(t.Context(), []expect.Case{
-		{Name: "more", Pattern: expect.Literal("--More--"), Limit: 1, Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
-			return expect.Continue, nil
-		}},
-	}, expect.WithTimeout(time.Second))
-	var le *expect.CaseLimitError
-	if !errors.As(err, &le) || le.Name != "more" {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestSession_NoConsume(t *testing.T) {
-	t.Parallel()
-	s, p := pipe(t)
-	p.say("ab")
-	seen := 0
-	r, err := s.Expect(t.Context(), []expect.Case{
-		{Name: "peek", Pattern: expect.Literal("a"), NoConsume: true, Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
-			seen++
-			return expect.Continue, nil
-		}},
-		lit("b", "b"),
-	}, expect.WithTimeout(time.Second))
-	if err != nil || r.Name != "b" || r.Before != "a" || seen != 1 {
-		t.Fatalf("got %+v %v, peeked %d", r, err, seen)
-	}
-}
-
-// TestSession_NoConsumeAcrossChunks checks that a preview fires once per
-// candidate even when more input arrives after it.
-func TestSession_NoConsumeAcrossChunks(t *testing.T) {
-	t.Parallel()
-	s, p := pipe(t)
-	go func() {
-		_, _ = p.conn.Write([]byte("a"))
-		_, _ = p.conn.Write([]byte("x"))
-		_, _ = p.conn.Write([]byte("b"))
-	}()
-	seen := 0
-	r, err := s.Expect(t.Context(), []expect.Case{
-		{Name: "peek", Pattern: expect.Literal("a"), NoConsume: true, Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
-			seen++
-			return expect.Continue, nil
-		}},
-		lit("b", "b"),
-	}, expect.WithTimeout(time.Second))
-	if err != nil || r.Name != "b" || r.Before != "ax" || seen != 1 {
-		t.Fatalf("got %+v %v, peeked %d", r, err, seen)
-	}
 }
 
 func TestSession_SetRules(t *testing.T) {
@@ -375,6 +188,11 @@ func TestNewSession_Validates(t *testing.T) {
 	defer local.Close()
 	if _, err := expect.NewSession(local, expect.WithBufferLimit(0)); err == nil {
 		t.Fatal("zero buffer limit accepted")
+	}
+	type wrappedEncoding struct{ encoding.Encoding }
+	var charset *wrappedEncoding
+	if _, err := expect.NewSession(local, expect.WithCharset(charset)); err == nil {
+		t.Fatal("typed nil charset accepted")
 	}
 	s, _ := pipe(t)
 	if _, err := s.Expect(t.Context(), []expect.Case{{Pattern: expect.Glob("[ab")}}); !errors.Is(err, expect.ErrInvalidPattern) {

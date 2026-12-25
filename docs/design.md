@@ -14,10 +14,11 @@
                    │ member × N（每成员：用例组、规则、扫描进度）
                 lease（唯一接收槽，ErrBusy）
                    │
- transport ─► readLoop ─► inbox(256 KiB 预读) ─► rx(待处理输入, ≤ 缓冲上限)
+ transport ─► readLoop ─► inbox(256 KiB 预读) ─► pending（原始输入与终端文本视图）
      ▲            │
-     │            └─► rxFilter(脱敏) ─► record.Transcript (log / cast / jsonl)
- Send* ─► txFilter(脱敏) ─► Transcript，然后 ─► transport（串行、截止时间、WriteError）
+     │            └─► rxFilter ─┐
+     │                           ├─► redact.Duplex ─► record.Transcript (log / cast)
+ Send* ─────────────► txFilter ─┘
  事件 ─► slog.MultiHandler(注入 Logger, jsonl) + Observer
 ```
 
@@ -25,37 +26,62 @@
 |---|---|
 | `session.go` | 构造、Close、读泵、输入规范化、脱敏与录像 |
 | `inbox.go`、`lease.go` | 读泵→接收方交接；接收槽与待处理输入 |
-| `wait.go` | `waiter`/`member`/`entry`：分组优先级、最早字节、次数上限、事件用例、超时预算 |
+| `wait.go` | 等待循环、成员轮询、超时预算与静默确认 |
+| `member.go` | 单个会话的用例分组、匹配进度、次数上限、事件分派与输出收集 |
 | `expect.go`、`background.go`、`group.go`、`interact*.go`、`relay.go` | 各接收方 |
 | `write.go` | 发送族、截止时间中断、退役 |
-| `event.go` | 事件、错误分类 |
+| `event.go`、`lifecycle.go` | 事件、错误分类、统计、保活与结束原因 |
+| `charset.go`、`output.go` | 跨块字符集转换与交互输出脱敏 |
 | `internal/scan` | 增量匹配：字面量与行局部正则断点续扫、Glob 翻译、All |
-| `internal/redact` | 流式脱敏：保留可能的密钥前缀；跨块、重叠、相邻合并；行级规则 |
+| `internal/redact` | 跨块密钥与行规则、隐藏匹配文本后的脱敏、双向录像顺序 |
+| `internal/vt` | 待处理输入、终端序列解析、文本与原始字节的消费位置映射 |
 | `record` | 录像配置（参数 > 环境 > 默认）、文件布局、三种格式、按天清理 |
 
 ## 匹配
 
 每次扫描按组：Before → 用例 → WithRules → After。第一个有匹配的组胜出；组内取最早开始的匹配，声明顺序破平（`WithMatchOrder(Declaration)` 取首个声明）。匹配消费到其结尾后运行处理器；`Continue` 重置相对计时器，`ContinueKeepTimer` 不重置。二者对应 Tcl 的 `exp_continue` 与 `exp_continue -continue_timer`；便捷包装 `Then`/`ReplyLineThenContinue` 用前者，`ThenKeepTimer` 用后者。
 
-`Exchange(ctx, line, cases)` = 先取租约、再 `SendLine`、再等待，计时器从发送后开始；总是开启 `WithOutput`：`Result.Output` 按顺序收集本次等待消费的全部字节（含继续的应答与分页），流式回退交出的字节除外；返回用例的 `Before`/`Match` 是 `Output` 的子串，大输出只复制一次。`WithOutput` 也可用于 Expect、Poll、Background、Group。`Case.Omit` 让分页、提示符等用例的匹配文本不进入 `Output`（其前文照收，`Result.Match` 仍有该文本）；`WithOutputLimit(n)` 收集超过 n 字节即以 `ErrOutputLimit` 结束等待（在越界匹配被消费后、其处理器运行前），已收集部分在 `Output`。取租约失败（`ErrBusy`）时不发送任何内容。逐接口“先初始化再配置”用会话 Before 规则应答 `[Y/N]`，每个接口一次 `Exchange`。
+`Exchange(ctx, line, cases)` 先取租约，再 `SendLine`，相对计时器从发送后开始。租约冲突返回 `ErrBusy`，发送量为零。`Exchange` 总是收集 `Result.Output`，也可在 Expect、Poll、Background、Group 中用 `WithOutput` 收集。输出按消费顺序累积，流式回退处理器单独接收其消费的字节。`Case.Omit` 保留匹配前文和 `Result.Match`，只从 `Output` 排除匹配文本。`WithOutputLimit(n)` 最多保留 n 字节，消费越界的匹配后返回 `ErrOutputLimit`，该匹配的处理器不会运行。逐接口“先初始化再配置”可用会话 Before 规则应答 `[Y/N]`，每个接口一次 `Exchange`。
 
 增量：缓冲只追加时，字面量从上次末尾回退 `len-1` 处续扫；可证明不跨行、不锚定文本开头的正则从最后一行行首续扫；其余正则全量扫描，可用 `WithSearchWindow(n)` 限定尾部窗口。所有正则（含 Glob 与忽略大小写字面量）先做必需字面量预筛：顶层串接上每个匹配都包含的最长字面量（忽略大小写时只取折叠集全在 ASCII 内的字符，跳过 U+FFFD），增量查找；不在缓冲中则不运行正则。任何消费或规则切换都重置进度。
 
-不完整的尾部 UTF-8 在更多字节或 EOF 到来前不参与正则搜索。
+`NoConsume` 的游标属于单个用例。每次预览后从该匹配的末尾继续，实际消费会重置所有游标。带行首或单词边界断言的正则按原窗口查找下一处匹配，以免在预览末尾产生假的起始断言。重复预览共享只读前文，消费、裁剪和终端改写后丢弃该快照。
+
+每个成员按组连续存放选中用例的状态，保留原始声明下标。处理器调用 `SetRules` 后，同一批剩余输入在下一次扫描时使用新规则。处理器执行时间计入空闲预算。继续匹配前先检查空闲计时器，期间已排队的输入或结束信号优先处理。
+
+不完整的尾部 UTF-8 在更多字节或 EOF 到来前不参与正则搜索，仍占用搜索窗口的字节数。正则断言以窗口开头为文本起点。`Line` 要求匹配从待处理输入的开头、CR 或 LF 之后开始，截短窗口不能把半行变成整行。
 
 ## 设备交互管线
 
-输入路径：传输读取 → 奇偶位/NUL 处理 → `WithCharset` 解码为 UTF-8（读泵内，跨块保留半个字符）→ 录像与脱敏 → inbox → `pull` 时 `WithTerminalFilter` 剥离控制序列并执行退格/光标左移擦除（可擦到尚未消费的字节，擦除后各用例重新扫描）→ 匹配。Interact 与 Relay 以原始字节拉取，操作员终端和转发目标看到的就是设备的原样输出。输出路径：UTF-8 文本写进录像，编码成设备字符集后再写入传输。
+输入从传输进入读泵，依次应用奇偶位和 NUL 处理、跨块字符集解码，然后分别送往脱敏录像和 inbox。接收租约持有者维护待处理输入。`WithTerminalFilter` 从原始输入生成文本视图，剥离控制序列并执行退格和光标左移，擦除已扫描文本后重新扫描。文本匹配消费到最后一个匹配字符对应的源字节，留在它后面的控制序列可交给 Interact 或 Relay。两者消费原始字节时同步推进文本视图，跨租约保留控制序列的解析状态。操作员终端和 `Route.Output` 经过脱敏。
+
+读泵每次使用一个 32 KiB 缓冲块。未启用字符集转换时，读泵把已填充的前缀交给 inbox，只向剩余空间继续读取。inbox 合并同一块里相邻的片段，避免对端逐字节发送时逐次复制和分配。启用字符集转换时，解码器为输出提供独立存储。
+
+接收方把数据复制到待处理输入后，只回收完整的原始读取块。部分块的尾部可能仍由读泵使用。每个会话最多暂存 8 个完整块，共 256 KiB，释放接收租约时清空空闲块。读泵和接收方之间没有跨会话共享的缓冲池。
+
+缓冲上限按原始待处理字节计数。消费前缀时推进游标，追加数据需要空间时再整理剩余字节。发送时，录像保存脱敏后的 UTF-8，传输接收设备字符集编码后的字节。
+
+解码器只在仍有后续输入且报告源字节不足时保留尾部。遇到解码错误，读泵先交出成功解码的前缀，再报告错误。若传输同时报告独立的读取错误，调用方可用 `errors.Is` 检查两种原因。
+
+Interact 和 Relay 对远端输入先尝试文本用例，再处理显式 `FullBuffer`，最后在正常结束时处理 `EOF` 或 `Default`。事件用例的 `Before` 是仍待处理的输入。Relay 在调用处理器之前转发这段前文，前面已经转发的部分不会重复发送。即使 EOF 处理器返回 `Continue`，本次转发仍结束。
+
+回显同步在获得写入权、完成编码和录像、设置截止时间并检查取消之后清理旧输入。普通命令使用 KMP 前缀表增量匹配，仅允许在字符之间插入 CR、LF 和 NUL。命令本身包含这些字节、无效 UTF-8 或替换字符时，沿用正则匹配。响应的搜索窗口只在同步完成后生效。
 
 命令同步分三道防线：`WithEcho` 在发送前丢弃陈旧输入，并以本行回显作为锚点（`WithEchoWait(d)` 最多等 d，等不到就不再依赖回显、直接继续匹配，失败退化为延迟，用于回显形态尚未在实机确认的平台）；`Case.Settle` 只在最后一行匹配提示符，静默一段时间才确认；`WithOutput`/`Omit`/`WithOutputLimit` 收集命令输出，排除分页与提示符，并限制大小。`Drain` 用于空闲时清空输入。
 
 ## 生命周期与排障
 
-`Done`/`Err` 给出会话结束的原因，三种情况先到者为准：输入结束、Close、写失败作废。`Stats` 服务于连接池的空闲剔除。`WithKeepalive` 只在空闲且没有接收方时发送，只丢弃对保活的应答；期间来的接收方会等待，不会得到 ErrBusy。日志级别：Debug 记录匹配、发送与扫描轨迹（`WithMatchTrace`）；Info 记录会话打开、关闭汇总与失败的等待（用例、待处理字节、静默时长、超时、录像路径）；Warn 记录写失败作废，以及 Close 后传输的 Read 迟迟不返回；Error 记录后台处理器 panic，只记堆栈。设备输出只在开启 trace 时出现，并且先经过脱敏。录像可以用 `expecttest.Replay` 回放成脚本化对端，做离线复现和回归测试。
+`Done` 和 `Err` 报告输入结束、主动关闭或会话作废中最先发生的原因。`Stats` 供连接池判断空闲时长。`WithKeepalive` 只在空闲且没有接收方时发送，保留原有待处理输入。接收方在保活期间按自己的 context 等待租约。Debug 记录匹配、发送以及可选的脱敏扫描轨迹（`WithMatchTrace`）。Info 记录会话打开、关闭汇总和等待失败诊断。Warn 记录写失败作废以及 Close 后 Read 迟迟未返回。后台处理器 panic 时，Error 日志记录堆栈。录像可用 `expecttest.Replay` 回放成脚本化对端，供离线回归使用。
 
 ## 录像
 
-`<Dir>/<YYYY-MM-DD>/<label>_<HHMMSS>_<session>.{log,cast,jsonl}`，目录 0700、文件 0600。新建 Recorder 时删除超过 `MaxAge` 的日期目录（只认日期名）。单文件到 `MaxSizeMB` 写截断标记后停止。每个文件经 64 KiB 缓冲写入：缓冲满、首个未落盘写入后 1 秒（定时器，不常驻协程）、`Close` 时落盘；进程崩溃最多丢失约 1 秒录像。`Required=false` 时写入失败只告警并丢弃该文件。
+收发两端分别识别密钥、重叠区间与行规则。`redact.Duplex` 按进入录像器的顺序保存每段的方向和原始长度。只要较早的提示符仍在等待换行或密钥后缀，后面的应答也会暂存。识别完成后依次写入 log 和 cast，关闭时冲刷两个方向的尾部。时间戳反映写入录像器的时刻，不能用来精确测量交互延迟。
+
+待判断数据最多保留 128 KiB 或 256 个连续同向片段。超过任一上限时，先保守遮蔽最早方向尚未确定的内容及其可能的续段。这可能额外遮蔽普通文本。即使启用了 `Required`，也要等字节完成脱敏后才同步写入存储。
+
+`<Dir>/<YYYY-MM-DD>/<label>_<HHMMSS>_<session>.{log,cast,jsonl}` 使用 0700 目录和 0600 文件权限。新建 Recorder 时删除超过 `MaxAge` 的日期目录。单文件到 `MaxSizeMB` 写截断标记后停止。普通录像在 64 KiB 缓冲写满、首笔待写超过 1 秒或 `Close` 时刷新。单一格式写入失败时，Recorder 告警并停用该格式。`Required` 使用同步写入，构造期间遇到录像错误会退回传输所有权，运行期间遇到录像错误会退役会话。
+
+自定义存储负责保留策略。`OpenSinkContext` 的工厂和 `ContextSink` 都应响应 context 取消。`SinkTimeout` 默认 5 秒，分别约束每个格式的单次打开、写入和关闭。写入与刷新对调用方施加回压，等待其他写入和依次处理多个格式可能累加耗时。会话 `Close` 会中断正在进行的写入，最终刷新与关闭各自使用独立的截止时间。`OpenSink` 的目标自行管理 I/O 时延。
 
 | 变量 | 默认 |
 |---|---|

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/text/encoding/simplifiedchinese"
+
 	"github.com/gatework/expect"
 	"github.com/gatework/expect/record"
 )
@@ -73,6 +75,15 @@ func BenchmarkSession_TerminalFilter(b *testing.B) {
 	benchSession(b, ansiBody, []expect.Case{{Pattern: expect.Literal("router#")}}, expect.WithTerminalFilter())
 }
 
+func BenchmarkSession_GB18030(b *testing.B) {
+	enc := simplifiedchinese.GB18030
+	body, err := enc.NewEncoder().Bytes([]byte(strings.Repeat("description 上行链路，端口通畅\r\n", 12000) + "路由器#"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	benchSession(b, body, []expect.Case{{Pattern: expect.Literal("路由器#")}}, expect.WithCharset(enc))
+}
+
 // BenchmarkSession_SettlePrompt measures a Settle prompt's final-line
 // search on large output; the input ends, so nothing waits.
 func BenchmarkSession_SettlePrompt(b *testing.B) {
@@ -125,6 +136,41 @@ func BenchmarkSession_PagerContinue(b *testing.B) {
 		}
 		_ = s.Close()
 		_ = remote.Close()
+	}
+}
+
+// BenchmarkSession_BufferedMatches consumes many small matches from one
+// batch that is already queued when the receive lease starts.
+func BenchmarkSession_BufferedMatches(b *testing.B) {
+	const count = 32 << 10
+	body := []byte(strings.Repeat("ok\n", count))
+	b.SetBytes(int64(len(body)))
+	hits := 0
+	cases := []expect.Case{
+		{Pattern: expect.Literal("ok\n"), Handler: func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+			hits++
+			if hits == count {
+				return expect.Return, nil
+			}
+			return expect.ContinueKeepTimer, nil
+		}},
+	}
+	for b.Loop() {
+		hits = 0
+		conn := newChunkConn(body)
+		conn.eof = true
+		s, err := expect.NewSession(conn, expect.WithoutRecording())
+		if err != nil {
+			b.Fatal(err)
+		}
+		<-s.Done()
+		_, err = s.Poll(b.Context(), cases)
+		if closeErr := s.Close(); closeErr != nil {
+			b.Fatal(closeErr)
+		}
+		if err != nil || hits != count {
+			b.Fatalf("matched %d of %d: %v", hits, count, err)
+		}
 	}
 }
 

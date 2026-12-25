@@ -1,7 +1,6 @@
 package expect
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -9,10 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 )
-
-// tailMargin is how much input before a diagnostic tail is filtered with
-// it, so a secret or a line rule cut by the tail start is still masked.
-const tailMargin = 256
 
 // maxCaseLabels bounds the case list of a failed-wait log line.
 const maxCaseLabels = 16
@@ -34,27 +29,13 @@ func WithMatchTrace(n int) SessionOption {
 }
 
 // tail returns the last n bytes of p redacted and quoted for a log line.
-func (s *Session) tail(p []byte, n int) string {
+func (s *Session) tail() string {
 	s.diagMu.Lock()
 	f := s.rxFilter.Clone()
 	s.diagMu.Unlock()
-	start := max(0, len(p)-n-max(tailMargin, f.MaxSecret()))
-	w := p[start:]
-	if start > 0 {
-		// Begin at a line, so line rules see whole lines, or at least past
-		// any secret the cut may have split.
-		if i := bytes.IndexByte(w, '\n'); i >= 0 {
-			w = w[i+1:]
-		} else {
-			w = w[min(f.MaxSecret(), len(w)):]
-		}
-	}
-	out := append(f.Append(w), f.Finish()...)
-	if len(out) > n {
-		out = out[len(out)-n:]
-		for len(out) > 0 && !utf8.RuneStart(out[0]) {
-			out = out[1:]
-		}
+	out := f.Tail(s.rx, s.o.trace, s.rxTrimmed, s.rxPartialLine, s.rxErr != nil)
+	for len(out) > 0 && !utf8.RuneStart(out[0]) {
+		out = out[1:]
 	}
 	return strconv.Quote(string(out))
 }
@@ -62,10 +43,10 @@ func (s *Session) tail(p []byte, n int) string {
 // trace logs one scan of a member when WithMatchTrace is on.
 func (m *member) trace(ctx context.Context, hit *entry) {
 	s := m.s
-	if s.o.trace == 0 || !s.log.Enabled(ctx, slog.LevelDebug) {
+	if s.o.trace == 0 || m.l.draining || !s.log.Enabled(ctx, slog.LevelDebug) {
 		return
 	}
-	attrs := []slog.Attr{slog.Int("pending", len(s.rx)), slog.String("tail", s.tail(s.rx, s.o.trace))}
+	attrs := []slog.Attr{slog.Int("pending", len(s.rx)), slog.String("tail", s.tail())}
 	if hit != nil {
 		attrs = append(attrs, slog.String("hit", hit.label()))
 	}
@@ -73,6 +54,7 @@ func (m *member) trace(ctx context.Context, hit *entry) {
 		attrs = append(attrs, slog.String("settling", m.settling.label()))
 	}
 	s.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelDebug, "expect: scan", attrs...)
+	s.checkDiagnostic()
 }
 
 // waitFailed logs a failed wait at Info with what an operator needs to
@@ -96,20 +78,21 @@ func (m *member) waitFailed(ctx context.Context, op Operation, o matchOptions, e
 		slog.Duration("timeout", o.timeout), slog.Any("transcript", s.tr.Paths()),
 	}
 	if s.o.trace > 0 {
-		attrs = append(attrs, slog.String("tail", s.tail(s.rx, s.o.trace)))
+		attrs = append(attrs, slog.String("tail", s.tail()))
 	}
 	s.log.LogAttrs(ctx, level, "expect: wait failed", attrs...)
+	s.checkDiagnostic()
 }
 
 // labels names the member's cases in priority order.
 func (m *member) labels() []string {
 	var out []string
 	for _, g := range m.groups() {
-		for _, e := range g {
+		for i := range g {
 			if len(out) == maxCaseLabels {
 				return append(out, "...")
 			}
-			out = append(out, e.label())
+			out = append(out, g[i].label())
 		}
 	}
 	return out

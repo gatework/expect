@@ -19,6 +19,7 @@ func mustLiteral(tb testing.TB, s string, fold bool) *Matcher {
 func TestMatcher_Find(t *testing.T) {
 	t.Parallel()
 	line, _ := Line([]byte("router#"), false)
+	foldedLine, _ := Line([]byte("K#"), true)
 	all, _ := All(mustLiteral(t, "b", false), mustLiteral(t, "a", false))
 	glob, err := Glob("sw*[0-9]#", false)
 	if err != nil {
@@ -37,6 +38,7 @@ func TestMatcher_Find(t *testing.T) {
 		{"line final", line, "show\r\nrouter# \x00", 6, 15, true},
 		{"line not final", line, "router#\r\nmore", 0, 0, false},
 		{"line mid", line, "xrouter#", 0, 0, false},
+		{"line unicode fold", foldedLine, "x\rK# ", 2, 7, true},
 		{"regexp", Regexp(regexp.MustCompile(`(?m)^(?P<host>\S+)#$`)), "a\nsw1#", 2, 6, true},
 		{"all any order", all, "xaxb", 1, 4, true},
 		{"glob", Regexp(glob), "hello\nsw-core9#", 6, 15, true},
@@ -87,13 +89,17 @@ func TestMatcher_Hold(t *testing.T) {
 	}{
 		{"literal prefix", mustLiteral(t, "~.", false), "abc~", 3},
 		{"literal none", mustLiteral(t, "~.", false), "abc", 3},
+		{"folded literal possible unicode prefix", mustLiteral(t, "K#", true), "K", 0},
+		{"folded literal split unicode prefix", mustLiteral(t, "K#", true), "x\xe2\x84", 1},
+		{"folded literal unrelated text", mustLiteral(t, "K#", true), "abcdef", 6},
+		{"folded literal ordinary prefix", mustLiteral(t, "Ab:", true), "xxaB", 2},
 		{"line-local regexp", Regexp(regexp.MustCompile(`a+b`)), "x\naa", 2},
 		{"spanning regexp", Regexp(regexp.MustCompile(`(?s)a.b`)), "x\naa", 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := tt.m.Hold([]byte(tt.buf)); got != tt.want {
+			if got := tt.m.Hold([]byte(tt.buf), 0); got != tt.want {
 				t.Fatalf("Hold = %d, want %d", got, tt.want)
 			}
 		})
@@ -146,19 +152,27 @@ func FuzzFindChunks(f *testing.F) {
 		Regexp(regexp.MustCompile(`(?i)ques?tion \[y/n\]`)),
 		Regexp(regexp.MustCompile(`(?s)Bu.*\[OK\]`)),
 		Regexp(regexp.MustCompile("a\uFFFDb")),
+		Regexp(regexp.MustCompile(`(?m)^abc$`)),
+		Regexp(regexp.MustCompile(`\babc`)),
 	}
 	f.Add([]byte("Are you SURE? [Y/N]"), uint8(4), uint8(7))
 	f.Add([]byte("x\xe2\x84\xaak:"), uint8(1), uint8(4))
 	f.Add([]byte("a\xffb"), uint8(1), uint8(8))
 	f.Add([]byte("xr#yr#\xe4r#"), uint8(2), uint8(9))
 	f.Add([]byte("aaaab"), uint8(1), uint8(10))
+	f.Add([]byte("xabc\nx"), uint8(0x84), uint8(11))
+	f.Add([]byte("xabc\nx"), uint8(0x84), uint8(12))
 	f.Fuzz(func(t *testing.T, data []byte, step, which uint8) {
 		m := matchers[int(which)%len(matchers)]
 		var st State
 		n := int(step)%7 + 1
+		window := 0
+		if step&0x80 != 0 {
+			window = int(step&31) + 1
+		}
 		for end := 0; end < len(data); {
 			end = min(end+n, len(data))
-			lim := Limits{Final: end == len(data)}
+			lim := Limits{Final: end == len(data), Window: window}
 			var fresh State
 			want, wantOK := m.Find(data[:end], &fresh, lim)
 			got, ok := m.Find(data[:end], &st, lim)
@@ -168,8 +182,13 @@ func FuzzFindChunks(f *testing.F) {
 				if !lim.Final {
 					e = completeUTF8(data[:end])
 				}
-				if ref := m.re.FindIndex(data[:e]); (ref != nil) != wantOK || wantOK && (ref[0] != want.Start || ref[1] != want.End) {
-					t.Fatalf("prefix %d: matcher %+v %v, regexp %v", end, want, wantOK, ref)
+				base := 0
+				if window > 0 {
+					base = min(e, max(0, end-window))
+				}
+				ref := m.re.FindIndex(data[base:e])
+				if (ref != nil) != wantOK || wantOK && (base+ref[0] != want.Start || base+ref[1] != want.End) {
+					t.Fatalf("window [%d:%d]: matcher %+v %v, regexp %v", base, e, want, wantOK, ref)
 				}
 			}
 			if ok != wantOK || ok && (got.Start != want.Start || got.End != want.End) {
@@ -215,7 +234,8 @@ func TestRequiredLiteral(t *testing.T) {
 		{`(x(yz)+)`, "yz", false},
 	}
 	for _, tt := range tests {
-		got, fold := requiredLiteral(regexp.MustCompile(tt.expr))
+		m := Regexp(regexp.MustCompile(tt.expr))
+		got, fold := m.req, m.reqFold
 		if string(got) != tt.want || len(got) > 0 && fold != tt.fold {
 			t.Errorf("%s: got %q fold %v, want %q fold %v", tt.expr, got, fold, tt.want, tt.fold)
 		}
@@ -308,5 +328,104 @@ func TestLine_SearchWindow(t *testing.T) {
 		if ok != tt.want || ok && (mt.Start != 2 || mt.End != len(tt.buf)) {
 			t.Fatalf("%q window %d: %+v %v", tt.buf, tt.window, mt, ok)
 		}
+	}
+}
+
+// A device may send a long line in small reads without a single LF.
+func BenchmarkFind_UnterminatedLine(b *testing.B) {
+	m := Regexp(regexp.MustCompile(`(?m)^router#[ \t]*$`))
+	buf := bytes.Repeat([]byte("x"), 256<<10)
+	b.SetBytes(int64(len(buf)))
+	for b.Loop() {
+		var st State
+		for end := 256; end <= len(buf); end += 256 {
+			m.Find(buf[:end], &st, Limits{})
+		}
+	}
+}
+
+func TestFind_SlidingWindow(t *testing.T) {
+	t.Parallel()
+	for _, expr := range []string{"(?m)^abc$", "(?m)^[a-c]+$", `\babc`} {
+		t.Run(expr, func(t *testing.T) {
+			t.Parallel()
+			m := Regexp(regexp.MustCompile(expr))
+			lim := Limits{Window: 5}
+			var st State
+			if _, ok := m.Find([]byte("xabc\n"), &st, lim); ok {
+				t.Fatal("matched inside a word")
+			}
+			buf := []byte("xabc\nx")
+			want, found := m.Find(buf, &State{}, lim)
+			got, ok := m.Find(buf, &st, lim)
+			if !found || !ok || got.Start != want.Start || got.End != want.End {
+				t.Fatalf("resumed %+v %v, fresh %+v %v", got, ok, want, found)
+			}
+		})
+	}
+}
+
+func TestMatcher_WindowWithPartialRune(t *testing.T) {
+	t.Parallel()
+	m := Regexp(regexp.MustCompile(`old\n`))
+	buf := []byte("old\nA\xe4\xbd")
+	if mt, ok := m.Find(buf, &State{}, Limits{Window: 5}); ok {
+		t.Fatalf("matched outside the last five bytes: %+v", mt)
+	}
+}
+
+func TestLine_RequiredPadding(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, pattern, input string
+		fold, want           bool
+	}{
+		{name: "space", pattern: "router# ", input: "router# ", want: true},
+		{name: "missing", pattern: "router# ", input: "router#"},
+		{name: "wrong", pattern: "router# ", input: "router#\t"},
+		{name: "mixed", pattern: "router#\t\x00", input: "router#\t\x00 ", want: true},
+		{name: "only padding", pattern: " ", input: " \t", want: true},
+		{name: "unicode fold", pattern: "K# ", input: "K#  ", fold: true, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m, err := Line([]byte(tt.pattern), tt.fold)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := []byte("x\n" + tt.input)
+			mt, found := m.Find(buf, &State{}, Limits{Window: len(tt.input)})
+			if found != tt.want || found && (mt.Start != 2 || mt.End != len(buf)) {
+				t.Fatalf("match %+v found=%v", mt, found)
+			}
+		})
+	}
+}
+
+func TestMatcher_PreviewAssertions(t *testing.T) {
+	t.Parallel()
+	re := regexp.MustCompile(`\b(a|ab)`)
+	re.Longest()
+	m := Regexp(re)
+	buf := bytes.Repeat([]byte("abx ab "), 64)
+	var st State
+	var lim Limits
+	for i, loc := range re.FindAllSubmatchIndex(buf, -1) {
+		got, ok := m.Find(buf, &st, lim)
+		if !ok || got.Start != loc[0] || got.End != loc[1] || got.Groups[3] != loc[3] {
+			t.Fatalf("match %d: got %+v, want %v", i, got, loc)
+		}
+		lim.After = got.End
+	}
+	if _, ok := m.Find(buf, &st, lim); ok {
+		t.Fatal("repeated preview")
+	}
+	buf = append(buf, 'a')
+	if got, ok := m.Find(buf, &st, lim); !ok || got.End != len(buf) {
+		t.Fatal("missed appended preview")
+	}
+	st.Reset()
+	if got, ok := m.Find([]byte("ab"), &st, Limits{}); !ok || got.Start != 0 {
+		t.Fatal("stale preview")
 	}
 }

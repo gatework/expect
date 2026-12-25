@@ -1,15 +1,46 @@
 package record
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestTranscript_ResizeAfterTruncation(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	c, err := newCastSink(&buf, Meta{}, time.Now(), 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &Transcript{cast: c, now: time.Now}
+	if err := tr.Received(bytes.Repeat([]byte{'x'}, 512)); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := tr.Resize(80, 24); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cast, err := ReadCast(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cast.Frames) != 1 || cast.Frames[0].Kind != FrameMarker ||
+		!strings.Contains(cast.Frames[0].Data, "truncated") {
+		t.Fatalf("want only a truncation marker, got %+v", cast.Frames)
+	}
+}
 
 // TestAppendJSONString checks that the hand-written encoder decodes to
 // exactly what json.Marshal of the same string decodes to.
@@ -123,5 +154,42 @@ func TestTranscript_RequiredFailurePersists(t *testing.T) {
 		if !errors.Is(err, first) {
 			t.Fatalf("lost first failure: %v", err)
 		}
+	}
+}
+
+func TestTranscript_StandaloneCR(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		send bool
+		want string
+	}{
+		{name: "close", want: " << device\r"},
+		{name: "switch direction", send: true, want: " << device\r\n >> cmd\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			at := time.Now()
+			tr := &Transcript{text: &textSink{w: &buf}, now: func() time.Time { return at }}
+			if err := tr.Received([]byte("device\r")); err != nil {
+				t.Fatal(err)
+			}
+			if tt.send {
+				if err := tr.Sent([]byte("cmd\r")); err != nil {
+					t.Fatal(err)
+				}
+				if err := tr.Sent([]byte("\n")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			text := strings.ReplaceAll(buf.String(), at.Format(stampLayout), "")
+			if text != tt.want {
+				t.Fatalf("log = %q", text)
+			}
+		})
 	}
 }

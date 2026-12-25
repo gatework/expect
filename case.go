@@ -44,8 +44,9 @@ type Case struct {
 	// cases.
 	Limit int
 	// NoConsume previews a text match without consuming it. A Continue
-	// then observes each candidate once, even as more input arrives;
-	// another case consuming input makes the next candidate new.
+	// resumes this case at the end of the preview, even if more matches
+	// are already buffered. Other cases still see the full input.
+	// Consuming input resets the preview position.
 	NoConsume bool
 	// Settle makes the case a prompt: it matches only text on the final
 	// line of pending input, and fires only once no input has arrived for

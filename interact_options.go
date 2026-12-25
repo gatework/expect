@@ -63,9 +63,13 @@ func WithInteractInputCases(cases ...Case) InteractOption {
 	}
 }
 
-// WithInteractOutputCases matches peer output while it is shown to the
-// operator; Return ends the interaction. Matching keeps a window of
-// min(64 KiB, buffer limit) bytes.
+// WithInteractOutputCases matches peer output. Return ends the interaction.
+// After text cases, FullBuffer handles overflow and EOF or Default handles
+// a clean end of input. Each receives the pending tail in Result.Before.
+// A clean EOF ends the interaction even after Continue.
+// Matching keeps min(64 KiB, buffer limit) bytes of forwarded output.
+// With forwarding disabled, overflow without a FullBuffer case leaves
+// the input pending and returns ErrBufferLimit, even at EOF.
 func WithInteractOutputCases(cases ...Case) InteractOption {
 	return func(o *interactOptions) error {
 		for i, c := range cases {

@@ -29,6 +29,7 @@ type Transcript struct {
 	cast     *castSink
 	events   slog.Handler
 	closers  []io.Closer
+	timed    []*timedSink // immutable after Open
 	paths    []string
 	closed   bool
 	required bool
@@ -70,6 +71,24 @@ func (t *Transcript) Handler() slog.Handler {
 // Paths returns the files of this transcript.
 func (t *Transcript) Paths() []string { return slices.Clone(t.paths) }
 
+// Err returns the first required recording failure, or nil.
+func (t *Transcript) Err() error {
+	if !t.required {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.failure
+}
+
+// InterruptWrites cancels writes currently running on context-aware
+// destinations. Final flushes and closes retain their I/O budgets.
+func (t *Transcript) InterruptWrites() {
+	for _, dst := range t.timed {
+		dst.interrupt()
+	}
+}
+
 // Close flushes and closes every file. It is idempotent.
 func (t *Transcript) Close() error {
 	t.mu.Lock()
@@ -79,6 +98,9 @@ func (t *Transcript) Close() error {
 	}
 	t.closed = true
 	var errs []error
+	if t.text != nil {
+		errs = append(errs, t.text.finish())
+	}
 	if t.cast != nil {
 		errs = append(errs, t.cast.finish(t.now()))
 	}
@@ -147,6 +169,9 @@ func (t *Transcript) open(f Format, file io.WriteCloser, path string, m Meta, st
 		t.cast = c
 	}
 	t.closers = append(t.closers, bf)
+	if dst, ok := file.(*timedSink); ok {
+		t.timed = append(t.timed, dst)
+	}
 	if path != "" {
 		t.paths = append(t.paths, path)
 	}

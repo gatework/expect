@@ -13,7 +13,8 @@ import (
 const maxNulls = 1024
 
 // Pacer returns the delay before the byte at offset; it runs while the
-// session's write lock is held.
+// session's write lock is held. A panic or Goexit after a partial write
+// retires the session before unwinding the caller.
 type Pacer func(offset int) time.Duration
 
 // Breaker is the optional transport capability behind SendBreak: an SSH
@@ -44,11 +45,15 @@ func (s *Session) Resize(rows, cols int) error {
 		return ErrClosed
 	}
 	if err := r.SetSize(rows, cols); err != nil {
-		return err
+		return streamFailure("resize", err)
 	}
 	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-	return s.tr.Resize(cols, rows)
+	err := s.tr.Resize(cols, rows)
+	s.diagMu.Unlock()
+	if err != nil {
+		s.startClose(err)
+	}
+	return err
 }
 
 type writeDeadliner interface {
@@ -59,12 +64,16 @@ type writeDeadliner interface {
 // Sends are serialized. An error before the write leaves the session
 // usable; an error after it closes the session and is a *WriteError.
 func (s *Session) Send(ctx context.Context, text string) (int, error) {
-	return s.send(ctx, []byte(text), 0, nil)
+	return s.send(ctx, []byte(text), sendOptions{})
 }
 
 // SendLine writes text followed by the line ending (WithLineEnding).
 func (s *Session) SendLine(ctx context.Context, text string) (int, error) {
-	return s.send(ctx, []byte(text+s.o.lineEnding), 0, nil)
+	return s.sendLine(ctx, text, nil)
+}
+
+func (s *Session) sendLine(ctx context.Context, text string, beforeWrite func()) (int, error) {
+	return s.send(ctx, []byte(text+s.o.lineEnding), sendOptions{beforeWrite: beforeWrite})
 }
 
 // SendSlow writes text in chunks of chunk bytes, waiting interval before
@@ -74,12 +83,13 @@ func (s *Session) SendSlow(ctx context.Context, text string, chunk int, interval
 	if chunk <= 0 || interval < 0 {
 		return 0, configError("slow send", "chunk must be positive and interval not negative")
 	}
-	return s.send(ctx, []byte(text), chunk, func(off int) time.Duration {
+	delay := func(off int) time.Duration {
 		if off > 0 {
 			return interval
 		}
 		return 0
-	})
+	}
+	return s.send(ctx, []byte(text), sendOptions{chunk: chunk, pacer: delay})
 }
 
 // SendPaced writes text byte by byte, waiting pacer(offset) before each.
@@ -87,7 +97,7 @@ func (s *Session) SendPaced(ctx context.Context, text string, pacer Pacer) (int,
 	if pacer == nil {
 		return 0, configError("pacer", "nil")
 	}
-	return s.send(ctx, []byte(text), 1, pacer)
+	return s.send(ctx, []byte(text), sendOptions{chunk: 1, pacer: pacer})
 }
 
 // SendNull writes count NUL bytes (1 to 1024), a keepalive some terminal
@@ -96,7 +106,7 @@ func (s *Session) SendNull(ctx context.Context, count int) (int, error) {
 	if count < 1 || count > maxNulls {
 		return 0, configError("null count", "out of range 1..1024")
 	}
-	return s.send(ctx, make([]byte, count), 0, nil)
+	return s.send(ctx, make([]byte, count), sendOptions{})
 }
 
 // SendBreak asks the transport to send a break of duration d. It fails
@@ -110,15 +120,13 @@ func (s *Session) SendBreak(ctx context.Context, d time.Duration) error {
 		return err
 	}
 	defer s.releaseWriter()
-	if err := ctx.Err(); err != nil {
-		return s.closedErr(err)
+	if err := s.writeContextErr(ctx); err != nil {
+		return err
 	}
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	err := b.Break(ctx, d)
-	s.emit(ctx, Event{Op: OpBreak, Duration: d, Err: classify(err)})
-	return err
+	ctx, cancel := s.scoped(ctx)
+	defer cancel()
+	err := s.closedErr(streamFailure("send break", b.Break(ctx, d)))
+	return s.complete(ctx, Event{Op: OpBreak, Duration: d}, err)
 }
 
 func (s *Session) acquireWriter(ctx context.Context) error {
@@ -134,8 +142,14 @@ func (s *Session) acquireWriter(ctx context.Context) error {
 
 func (s *Session) releaseWriter() { <-s.writing }
 
-// send writes p, paced when pacer is set, under the write lock.
-func (s *Session) send(ctx context.Context, p []byte, chunk int, pacer Pacer) (int, error) {
+type sendOptions struct {
+	chunk       int
+	pacer       Pacer
+	beforeWrite func() // unpaced lines only, at transport admission
+}
+
+// send serializes the entire operation, including paced writes.
+func (s *Session) send(ctx context.Context, p []byte, o sendOptions) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
 	}
@@ -143,15 +157,15 @@ func (s *Session) send(ctx context.Context, p []byte, chunk int, pacer Pacer) (i
 		return 0, err
 	}
 	defer s.releaseWriter()
-	return s.sendLocked(ctx, p, chunk, pacer)
+	return s.sendLocked(ctx, p, o)
 }
 
-func (s *Session) sendLocked(ctx context.Context, p []byte, chunk int, pacer Pacer) (int, error) {
-	if s.closed.Load() {
-		return 0, ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
+func (s *Session) sendLocked(ctx context.Context, p []byte, o sendOptions) (int, error) {
+	if err := s.writeContextErr(ctx); err != nil {
 		return 0, err
+	}
+	if len(p) == 0 {
+		return 0, nil // even a zero-length transport write can block
 	}
 	wire, err := s.encodeText(p)
 	if err != nil {
@@ -159,38 +173,64 @@ func (s *Session) sendLocked(ctx context.Context, p []byte, chunk int, pacer Pac
 	}
 	// The transcript keeps the UTF-8 text, so it reads and redacts alike
 	// whatever the device charset.
-	if err := s.recordSent(p); err != nil {
+	if err := s.record(s.txFilter, p); err != nil {
 		s.startClose(err)
 		return 0, err
 	}
-	p = wire
 	start := time.Now()
-	n, err := s.writeChunks(ctx, p, chunk, pacer)
-	s.noteSent(n)
-	if _, failed := errors.AsType[*WriteError](err); failed {
-		s.startClose(err)
+	var n int
+	if o.pacer == nil {
+		n, err = s.writeAll(ctx, wire, 0, o.beforeWrite)
+	} else {
+		n, err = s.writePaced(ctx, wire, o, start)
 	}
-	s.emit(ctx, Event{Op: OpSend, Bytes: n, Duration: time.Since(start), Err: classify(err)})
-	if err != nil {
-		return n, err
-	}
-	return n, nil
+	return n, s.finishSend(ctx, start, n, err)
 }
 
-func (s *Session) writeChunks(ctx context.Context, p []byte, chunk int, pacer Pacer) (int, error) {
-	if pacer == nil {
-		return s.writeAll(ctx, p, 0)
+func (s *Session) finishSend(ctx context.Context, start time.Time, n int, err error) error {
+	s.noteSent(n)
+	ev := Event{Op: OpSend, Bytes: n, Duration: time.Since(start)}
+	if _, failed := errors.AsType[*WriteError](err); failed {
+		reported := make(chan struct{})
+		defer close(reported)
+		s.closeAfter(err, reported)
 	}
-	for off := 0; off < len(p); {
-		err := s.waitPace(ctx, pacer(off))
+	return s.complete(ctx, ev, err)
+}
+
+func (s *Session) writePaced(ctx context.Context, p []byte, o sendOptions, start time.Time) (int, error) {
+	off := 0
+	pacing := false
+	defer func() {
+		// A failed pacer must not leave a partially sent command live.
+		// Retire the session, then let the caller observe the original panic or Goexit.
+		if !pacing || off == 0 {
+			return
+		}
+		v := recover()
+		kind := CallbackExited
+		if v != nil {
+			kind = CallbackPanicked
+		}
+		err := &WriteError{Written: off, Cause: &CallbackError{Kind: kind}}
+		_ = s.finishSend(ctx, start, off, err)
+		if v != nil {
+			panic(v)
+		}
+	}()
+	for off < len(p) {
+		pacing = true
+		delay := o.pacer(off)
+		pacing = false
+		err := s.waitPace(ctx, delay)
 		if err != nil {
 			if off > 0 {
 				err = &WriteError{Written: off, Cause: err}
 			}
 			return off, err
 		}
-		end := off + min(chunk, len(p)-off)
-		n, err := s.writeAll(ctx, p[off:end], off)
+		end := off + min(o.chunk, len(p)-off)
+		n, err := s.writeAll(ctx, p[off:end], off, nil)
 		off += n
 		if err != nil {
 			return off, err
@@ -211,50 +251,62 @@ func (s *Session) waitPace(ctx context.Context, d time.Duration) error {
 		case <-t.C:
 		}
 	}
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	return ctx.Err()
+	return s.writeContextErr(ctx)
 }
 
 // writeAll writes p to the transport, bounded by ctx and the write
 // timeout. A transport with write deadlines is interrupted through them;
 // any other transport is closed to interrupt it.
-func (s *Session) writeAll(ctx context.Context, p []byte, prior int) (int, error) {
+func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite func()) (int, error) {
 	deadline := s.writeDeadline(ctx)
-	dl, ok := s.t.(writeDeadliner)
-	if ok {
+	dl, _ := s.t.(writeDeadliner)
+	if dl != nil {
 		if err := dl.SetWriteDeadline(deadline); err != nil {
 			if !unsupportedDeadline(err) {
 				if prior > 0 {
 					return 0, &WriteError{Written: prior, Cause: err}
 				}
-				return 0, err
+				return 0, streamFailure("set write deadline", err)
 			}
-			ok = false
+			dl = nil
 		}
 	}
-	interrupt := func() { _ = s.closeTransport() }
-	if ok {
-		interrupt = func() { _ = dl.SetWriteDeadline(time.Unix(1, 0)) }
-	}
-	// Use one interruption source for fallback transports. Joining an
-	// already started callback keeps its deadline out of the next write.
-	if !ok && !deadline.IsZero() {
+	if dl == nil && !deadline.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
+	// Encoding, recording and installing a deadline can take time.
+	// Recheck cancellation before admitting this chunk to the transport.
+	if err := s.writeContextErr(ctx); err != nil {
+		if dl != nil {
+			_ = dl.SetWriteDeadline(time.Time{})
+		}
+		if prior > 0 {
+			return 0, &WriteError{Written: prior, Cause: err}
+		}
+		return 0, err
+	}
+	if beforeWrite != nil {
+		beforeWrite()
+	}
+	return s.writeTransport(ctx, p, prior, dl)
+}
+
+// writeTransport admits one write. Join any interruption callback before
+// releasing the writer so a deadline cannot spill over to the next send.
+func (s *Session) writeTransport(ctx context.Context, p []byte, prior int, dl writeDeadliner) (int, error) {
 	var stop func() bool
-	var interrupted chan struct{}
+	var interrupted chan error
 	if ctx.Done() != nil {
-		interrupted = make(chan struct{})
-		stop = context.AfterFunc(ctx, func() { interrupt(); close(interrupted) })
+		interrupted = make(chan error, 1)
+		stop = context.AfterFunc(ctx, func() { interrupted <- s.interruptWrite(dl) })
 	}
 	n, err := s.t.Write(p)
 	if stop != nil && !stop() {
-		<-interrupted
-		if !ok && err == nil {
+		if interruptErr := <-interrupted; interruptErr != nil {
+			err = errors.Join(err, interruptErr)
+		} else if dl == nil && err == nil {
 			err = ctx.Err()
 		}
 	}
@@ -267,7 +319,7 @@ func (s *Session) writeAll(ctx context.Context, p []byte, prior int) (int, error
 		}
 		return n, &WriteError{Written: prior + n, Cause: s.closedErr(err)}
 	}
-	if ok {
+	if dl != nil {
 		// Clearing the deadline of a transport the peer already closed is
 		// harmless: the write itself completed.
 		if err := dl.SetWriteDeadline(time.Time{}); err != nil && !isClosed(err) {
@@ -275,6 +327,28 @@ func (s *Session) writeAll(ctx context.Context, p []byte, prior int) (int, error
 		}
 	}
 	return n, nil
+}
+
+// interruptWrite falls back to Close if the transport rejects a new
+// deadline. A previous successful SetWriteDeadline does not guarantee
+// that the blocked write can still be interrupted through it.
+func (s *Session) interruptWrite(dl writeDeadliner) error {
+	var err error
+	if dl != nil {
+		err = dl.SetWriteDeadline(time.Unix(1, 0))
+		if err == nil {
+			return nil
+		}
+	}
+	s.interrupting.Store(true)
+	return errors.Join(err, s.closeTransport())
+}
+
+func (s *Session) writeContextErr(ctx context.Context) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return ctx.Err()
 }
 
 func (s *Session) writeDeadline(ctx context.Context) time.Time {

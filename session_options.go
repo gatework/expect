@@ -72,8 +72,8 @@ func WithWriteTimeout(d time.Duration) SessionOption {
 	}
 }
 
-// WithBufferLimit bounds unmatched input in bytes. The default is 8 MiB;
-// up to one read and the 256 KiB read-ahead may be held beyond it.
+// WithBufferLimit bounds unmatched input before terminal filtering. The
+// default is 8 MiB. A read and the 256 KiB read-ahead may add to it.
 func WithBufferLimit(n int) SessionOption {
 	return func(o *sessionOptions) error {
 		if n <= 0 {
@@ -193,8 +193,8 @@ func WithStripParity(enabled bool) SessionOption {
 // window titles) are removed, and backspace and cursor-left erase the
 // characters before them on the current line, as devices do to wipe a
 // pager prompt or redraw a long command. Patterns, Results and Output then
-// hold plain text. Transcripts keep the raw bytes for faithful replay;
-// Interact and Relay forward raw bytes too.
+// hold plain text. Transcripts retain control sequences for replay.
+// Interact and Relay can still forward the original unconsumed input.
 func WithTerminalFilter() SessionOption {
 	return func(o *sessionOptions) error {
 		o.terminal = true
@@ -205,13 +205,14 @@ func WithTerminalFilter() SessionOption {
 // WithCharset declares the peer's character set, for devices that speak
 // GB18030, GBK or Big5 rather than UTF-8. Input is decoded to UTF-8 before
 // it is recorded, redacted and matched, so patterns, secrets, Results and
-// transcripts are UTF-8; Send encodes text to enc and fails with
+// transcripts are UTF-8. A decoding failure ends input after the
+// successfully decoded prefix. Send encodes text to enc and fails with
 // ErrUnencodable, sending nothing, when enc cannot represent it. Typical
 // values are simplifiedchinese.GB18030 and traditionalchinese.Big5 from
 // golang.org/x/text/encoding.
 func WithCharset(enc encoding.Encoding) SessionOption {
 	return func(o *sessionOptions) error {
-		if enc == nil {
+		if isNil(enc) {
 			return configError("charset", "nil")
 		}
 		o.charset = enc
