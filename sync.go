@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/gatework/expect/internal/scan"
 )
 
 // Drain discards input until the peer has been quiet for quiet, the
@@ -37,7 +40,7 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 	m, r, err := w.run(ctx)
 	if w.drainQuiet || w.inputEnd {
 		r = m.pending()
-		m.l.consume(len(s.rx))
+		m.l.consumeAll()
 		if w.drainQuiet {
 			err = nil
 		}
@@ -45,8 +48,7 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 	if err != nil && m != nil {
 		m.waitFailed(ctx, OpDrain, o, err)
 	}
-	s.emit(ctx, Event{Op: OpDrain, Bytes: len(r.Before), Duration: time.Since(start), Err: classify(err)})
-	return r, err
+	return r, s.complete(ctx, Event{Op: OpDrain, Bytes: len(r.Before), Duration: time.Since(start)}, err)
 }
 
 // WithEcho makes Exchange synchronize on the echo of its line before
@@ -87,6 +89,9 @@ var errEchoMissed = fmt.Errorf("%w: %w", ErrNoEcho, ErrTimeout)
 
 // echoPattern matches line as a device echoes it.
 func echoPattern(line string) (Pattern, error) {
+	if m, ok := scan.Echo(line); ok {
+		return Pattern{kind: patternEcho, m: m}, nil
+	}
 	var b strings.Builder
 	for i, r := range line {
 		if i > 0 {
@@ -94,22 +99,33 @@ func echoPattern(line string) (Pattern, error) {
 		}
 		b.WriteString(regexp.QuoteMeta(string(r)))
 	}
-	re, err := regexp.Compile(b.String())
-	if err != nil {
-		return Pattern{}, fmt.Errorf("%w: echo: %w", ErrInvalidPattern, err)
-	}
-	return FromRegexp(re)
+	return Compile(b.String())
 }
 
-// awaitEcho discards stale input, then waits for the echo of line, which
-// was sent after the discard. It returns how many stale bytes it dropped.
-func (s *Session) awaitEcho(ctx context.Context, l *lease, line string, o matchOptions) (int, error) {
-	p, err := echoPattern(line)
-	if err != nil {
-		return 0, err
+// syncEcho records the entire synchronization stage, including any
+// input discarded at write admission. An optional miss keeps the input.
+func (l *lease) syncEcho(ctx context.Context, p Pattern, stale int, o matchOptions) error {
+	s := l.s
+	start := time.Now()
+	n, err := l.awaitEcho(ctx, p, o)
+	ev := Event{Op: OpEcho, Bytes: stale + n, Duration: time.Since(start), Err: classify(err)}
+	if failure := s.emit(ctx, ev); failure != nil {
+		return errors.Join(err, failure)
 	}
-	eo := o
-	eo.output, eo.outLimit, eo.rules, eo.stream = false, 0, nil, nil
+	if !errors.Is(err, errEchoMissed) {
+		return err
+	}
+	s.log.LogAttrs(ctx, slog.LevelInfo, "expect: no echo, matching without it",
+		slog.Duration("waited", ev.Duration.Round(time.Millisecond)), slog.Int("pending", len(s.rx)))
+	s.checkDiagnostic()
+	return nil
+}
+
+// awaitEcho returns the number of bytes skipped before the echo.
+func (l *lease) awaitEcho(ctx context.Context, p Pattern, o matchOptions) (int, error) {
+	// The response search window can exclude the entire command when
+	// the peer returns the echo and response in a single read.
+	eo := matchOptions{timeout: o.timeout, idle: o.idle}
 	if o.echoWait > 0 {
 		eo.timeout, eo.idle = o.echoWait, 0
 		if o.timeout > 0 {
@@ -132,9 +148,9 @@ func (s *Session) awaitEcho(ctx context.Context, l *lease, line string, o matchO
 // discard drops the input pending on a held lease and returns its size.
 func (l *lease) discard() int {
 	pending := len(l.s.rx)
-	l.consume(pending)
+	l.consumeAll()
 	l.pull()
 	n := len(l.s.rx)
-	l.consume(n)
+	l.consumeAll()
 	return pending + n
 }

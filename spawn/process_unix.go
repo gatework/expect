@@ -29,7 +29,8 @@ type Process struct {
 	pty     *os.File
 	s       *expect.Session
 	stop    func() bool
-	killMu  sync.Mutex // guards kill
+	killMu  sync.Mutex // guards kill and exited
+	exited  bool
 	kill    *time.Timer
 	once    sync.Once
 	status  ExitStatus
@@ -39,6 +40,9 @@ type Process struct {
 // Start runs program with args on a new terminal and returns its Process.
 // Canceling ctx hangs up the child; it does not close the Session.
 func Start(ctx context.Context, program string, args []string, opts ...Option) (*Process, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	o, err := applyOptions(opts)
 	if err != nil {
 		return nil, err
@@ -85,6 +89,7 @@ func (p *Process) Wait() (ExitStatus, error) {
 		err := p.cmd.Wait()
 		p.stop()
 		p.killMu.Lock()
+		p.exited = true
 		if p.kill != nil {
 			p.kill.Stop()
 		}
@@ -115,7 +120,8 @@ func (p *Process) String() string { return fmt.Sprintf("spawn.Process(%d)", p.PI
 func (p *Process) hangup() {
 	p.killMu.Lock()
 	defer p.killMu.Unlock()
-	if p.kill != nil {
+	// Close may follow Wait after the process group ID has been reused.
+	if p.exited || p.kill != nil {
 		return
 	}
 	_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGHUP)

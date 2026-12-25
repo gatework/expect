@@ -19,7 +19,7 @@ type Group struct {
 
 // groupRun lets Add and Remove reach a running Expect.
 type groupRun struct {
-	ctl  chan func(*waiter)
+	ctl  chan waitControl
 	done chan struct{}
 }
 
@@ -51,47 +51,46 @@ func (g *Group) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (
 		g.mu.Unlock()
 		return nil, failed("", nil), ErrNoSessions
 	}
-	first := g.members[0]
-	o, err := first.prepare(cases, opts)
-	if err != nil {
+	sessions := slices.Clone(g.members)
+	run := &groupRun{ctl: make(chan waitControl), done: make(chan struct{})}
+	g.run = run
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.run = nil
+		close(run.done)
 		g.mu.Unlock()
+	}()
+
+	o, err := sessions[0].prepare(cases, opts)
+	if err != nil {
 		return nil, failed("", nil), err
 	}
 	wake := make(chan struct{}, 1)
-	members, err := g.lease(ctx, wake, cases, o)
+	members, err := leaseGroup(ctx, sessions, wake, cases, o)
 	if err != nil {
-		g.mu.Unlock()
 		return nil, failed("", nil), err
 	}
-	run := &groupRun{ctl: make(chan func(*waiter)), done: make(chan struct{})}
-	g.run = run
-	g.mu.Unlock()
-
 	w := newWaiter(o, wake, members...)
 	w.control, w.cases = run.ctl, cases
 	defer func() {
 		for _, m := range w.members {
 			m.l.release()
 		}
-		g.mu.Lock()
-		g.run = nil
-		close(run.done)
-		g.mu.Unlock()
 	}()
 	start := time.Now()
 	m, r, err := w.wait(ctx)
-	if m == nil || m.l == nil {
+	if m == nil {
 		return nil, r, err
 	}
 	if err != nil {
 		m.waitFailed(ctx, OpExpect, o, err)
 	}
-	m.s.emit(ctx, Event{Op: OpExpect, Case: r.Name, Scope: r.Scope, CaseIndex: r.CaseIndex, Duration: time.Since(start), Err: classify(err)})
-	return m.s, r, err
+	return m.s, r, m.s.completeWait(ctx, OpExpect, r, start, err)
 }
 
-// Add makes s a member. During Expect, s joins the running wait once its
-// input can be taken; ErrBusy means another receiver holds it.
+// Add makes s a member. During Expect, Add waits for an active keepalive
+// without delaying the other members. Another receiver on s returns ErrBusy.
 func (g *Group) Add(ctx context.Context, s *Session) error {
 	g.mu.Lock()
 	err := g.check(s)
@@ -99,71 +98,96 @@ func (g *Group) Add(ctx context.Context, s *Session) error {
 	if err != nil {
 		return err
 	}
-	return g.change(ctx, func() error {
-		if err := g.check(s); err != nil {
-			return err
-		}
-		g.members = append(g.members, s)
-		return nil
-	}, func(w *waiter) error {
-		l, err := s.acquire(ctx, w.wake)
-		if err != nil {
-			return err
-		}
-		m := newMember(l, w.cases, w.o)
-		m.group = true
-		w.members = append(w.members, m)
-		return nil
-	})
+	return g.change(ctx, s, g.add)
 }
 
 // Remove drops s from the group. During Expect, its input is released with
 // any unconsumed bytes kept for the next receiver.
 func (g *Group) Remove(ctx context.Context, s *Session) error {
-	return g.change(ctx, func() error {
-		g.members = slices.DeleteFunc(g.members, func(m *Session) bool { return m == s })
-		return nil
-	}, func(w *waiter) error {
-		w.members = slices.DeleteFunc(w.members, func(m *member) bool {
-			if m.s == s {
-				m.l.release()
-				return true
-			}
-			return false
-		})
-		return nil
-	})
+	return g.change(ctx, s, g.remove)
 }
 
-// change applies a membership change: to the member list (g.mu held) and,
-// during Expect, first to the running wait on its own goroutine.
-func (g *Group) change(ctx context.Context, list func() error, live func(*waiter) error) error {
+// change updates both member lists together. Only the waiter can edit its
+// live list, so it reports a pending keepalive to the caller for retry.
+func (g *Group) change(ctx context.Context, s *Session, apply func(*Session, *waiter) admission) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		g.mu.Lock()
 		run := g.run
 		if run == nil {
 			defer g.mu.Unlock()
-			return list()
+			return apply(s, nil).err
 		}
 		g.mu.Unlock()
-		reply := make(chan error, 1)
+
+		reply := make(chan admission, 1)
 		select {
-		case run.ctl <- func(w *waiter) {
-			g.mu.Lock()
-			defer g.mu.Unlock()
-			if err := live(w); err != nil {
-				reply <- err
+		case run.ctl <- func(_ context.Context, w *waiter) {
+			if err := ctx.Err(); err != nil {
+				reply <- admission{err: err}
 				return
 			}
-			reply <- list()
+			g.mu.Lock()
+			result := apply(s, w)
+			g.mu.Unlock()
+			reply <- result
 		}:
-			return <-reply
+			// Once accepted, wait for a definitive answer even if ctx ends.
 		case <-run.done:
-			// The Expect ended first; apply the change to the list.
+			continue
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+
+		result := <-reply
+		if result.retry == nil {
+			return result.err
+		}
+		select {
+		case <-result.retry:
+		case <-run.done: // retry against the next wait or just the member list
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.done:
+			return ErrClosed
+		}
 	}
+}
+
+// add and remove run with g.mu held. A nil waiter means the group is idle.
+func (g *Group) add(s *Session, w *waiter) admission {
+	if err := g.check(s); err != nil {
+		return admission{err: err}
+	}
+	if w != nil {
+		l := &lease{s: s, wake: w.wake}
+		if a := l.tryClaim(); a.retry != nil || a.err != nil {
+			return a
+		}
+		m := newMember(l, w.cases, w.o)
+		m.group = true
+		w.members = append(w.members, m)
+	}
+	g.members = append(g.members, s)
+	return admission{}
+}
+
+func (g *Group) remove(s *Session, w *waiter) admission {
+	i := slices.Index(g.members, s)
+	if i < 0 {
+		return admission{}
+	}
+	if w != nil {
+		w.members[i].l.release()
+		w.members = slices.Delete(w.members, i, i+1)
+		if i < w.next {
+			w.next--
+		}
+	}
+	g.members = slices.Delete(g.members, i, i+1)
+	return admission{}
 }
 
 // check rejects nil and duplicate members; g.mu is held.
@@ -177,10 +201,10 @@ func (g *Group) check(s *Session) error {
 	return nil
 }
 
-// lease takes the input of every member, or of none.
-func (g *Group) lease(ctx context.Context, wake chan struct{}, cases []Case, o matchOptions) ([]*member, error) {
-	members := make([]*member, 0, len(g.members))
-	for _, s := range g.members {
+// leaseGroup takes the input of every member, or of none.
+func leaseGroup(ctx context.Context, sessions []*Session, wake chan struct{}, cases []Case, o matchOptions) ([]*member, error) {
+	members := make([]*member, 0, len(sessions))
+	for _, s := range sessions {
 		l, err := s.acquire(ctx, wake)
 		if err != nil {
 			for _, m := range members {

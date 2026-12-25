@@ -84,17 +84,60 @@ type Event struct {
 // the operation. It must be fast and must not call the Session.
 type Observer func(Event)
 
-// emit logs ev on the session logger and the transcript, then notifies
-// observers.
-func (s *Session) emit(ctx context.Context, ev Event) {
+// checkDiagnostic checks required JSONL writes outside emit. slog.Logger
+// discards errors returned by a handler.
+func (s *Session) checkDiagnostic() {
+	if err := s.tr.Err(); err != nil {
+		s.startClose(err)
+	}
+}
+
+// completeWait records a receiver's result without losing the result or
+// the original error if the required completion event fails.
+func (s *Session) completeWait(ctx context.Context, op Operation, r Result, start time.Time, err error) error {
+	ev := Event{Op: op, Case: r.Name, Scope: r.Scope, CaseIndex: r.CaseIndex, Duration: time.Since(start)}
+	return s.complete(ctx, ev, err)
+}
+
+func (s *Session) complete(ctx context.Context, ev Event, err error) error {
+	ev.Err = classify(err)
+	if failure := s.emit(ctx, ev); failure != nil && !errors.Is(err, failure) {
+		if err == nil {
+			return failure
+		}
+		return errors.Join(err, failure)
+	}
+	return err
+}
+
+// emit records ev and reports a required transcript failure to the
+// operation, its observers and Stats. slog itself discards handler errors.
+func (s *Session) emit(ctx context.Context, ev Event) error {
 	ev.Session = s.id
-	s.count(ev)
 	if s.log.Enabled(ctx, slog.LevelDebug) {
 		s.logEvent(context.WithoutCancel(ctx), ev)
 	}
+	err := s.tr.Err()
+	if err != nil {
+		if ev.Err == ClassNone {
+			// The peer already accepted these bytes. Publish the same
+			// write error to the sender and to Session.Err.
+			if ev.Op == OpSend {
+				err = &WriteError{Written: ev.Bytes, Cause: err}
+			}
+			ev.Err = classify(err)
+		}
+		if ev.Op != OpOpen && !s.closed.Load() {
+			reported := make(chan struct{})
+			defer close(reported)
+			s.closeAfter(err, reported)
+		}
+	}
+	s.count(ev)
 	for _, o := range s.o.observers {
 		o(ev)
 	}
+	return err
 }
 
 // logEvent writes ev to the session logger.
@@ -137,7 +180,7 @@ func classify(err error) ErrorClass {
 		return ClassWrite
 	case errors.Is(err, ErrClosed), errors.Is(err, io.ErrClosedPipe), errors.Is(err, os.ErrClosed):
 		return ClassClosed
-	case errors.Is(err, io.EOF):
+	case cleanEOF(err):
 		return ClassEOF
 	case errors.Is(err, ErrBufferLimit), errors.Is(err, ErrOutputLimit):
 		return ClassBufferLimit

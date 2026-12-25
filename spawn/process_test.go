@@ -136,3 +136,16 @@ func TestQuietPTY_Close(t *testing.T) {
 		}
 	}
 }
+
+func TestStart_AlreadyCanceled(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	p, err := spawn.Start(ctx, "/bin/sh", []string{"-c", "exit 0"}, spawn.WithSessionOptions(expect.WithoutRecording()))
+	if p != nil {
+		_ = p.Close()
+	}
+	if p != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("started=%t, err=%v", p != nil, err)
+	}
+}

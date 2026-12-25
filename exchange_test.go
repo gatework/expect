@@ -245,25 +245,46 @@ func TestCase_OmitRejected(t *testing.T) {
 	}
 }
 
-// TestWithOutputLimit checks that collecting more than the limit fails the
-// wait and keeps what was collected.
+// TestWithOutputLimit checks that the crossing match is consumed, its
+// handler is skipped, and collection stops exactly at the limit.
 func TestWithOutputLimit(t *testing.T) {
 	t.Parallel()
 	s, p := pipe(t)
 	p.say("0123456789 --More-- ")
 	go func() {
 		p.hear(" ")
-		p.say("abcdefghij\nr1#")
+		p.say("abcdefghij\nr1# next")
 	}()
+	prompt := lit("prompt", "#")
+	prompt.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		t.Error("ran the handler for a match that crossed the output limit")
+		return expect.Return, nil
+	}
 	r, err := s.Expect(t.Context(), []expect.Case{
 		{Name: "more", Pattern: expect.Literal(" --More-- "), Omit: true, Handler: expect.ReplyThenContinue(" ")},
-		lit("prompt", "#"),
+		prompt,
 	}, expect.WithOutputLimit(15))
-	if !errors.Is(err, expect.ErrOutputLimit) || r.Output != "0123456789abcdefghij\nr1#" || r.CaseIndex != -1 {
-		t.Fatalf("got %v output %q case %d", err, r.Output, r.CaseIndex)
+	if !errors.Is(err, expect.ErrOutputLimit) || r.Output != "0123456789abcde" || r.Before != " next" || r.CaseIndex != -1 {
+		t.Fatalf("got %v output %q pending %q case %d", err, r.Output, r.Before, r.CaseIndex)
+	}
+	if r, err := s.Poll(t.Context(), []expect.Case{lit("next", " next")}); err != nil || r.Match != " next" {
+		t.Fatalf("next receive: match=%q err=%v", r.Match, err)
 	}
 	if _, err := s.Expect(t.Context(), nil, expect.WithOutputLimit(-1)); !errors.As(err, new(*expect.ConfigError)) {
 		t.Fatalf("negative limit: %v", err)
+	}
+}
+
+func TestWithOutputLimit_EOF(t *testing.T) {
+	t.Parallel()
+	s, p := pipe(t)
+	go func() {
+		defer p.conn.Close()
+		_, _ = io.WriteString(p.conn, "abcdef")
+	}()
+	r, err := s.Expect(t.Context(), []expect.Case{{Pattern: expect.EOF()}}, expect.WithOutputLimit(4))
+	if !errors.Is(err, expect.ErrOutputLimit) || r.Before != "" || r.Output != "abcd" {
+		t.Fatalf("EOF: got %v output %q pending %q", err, r.Output, r.Before)
 	}
 }
 
@@ -281,4 +302,101 @@ func TestKeepTimer_ExpiresBeforeBufferedPrompt(t *testing.T) {
 			t.Fatalf("expired wait %+v: %v", r, err)
 		}
 	})
+}
+
+func TestExchange_EchoDuringWriterQueue(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		echo expect.MatchOption
+	}{
+		{name: "required", echo: expect.WithEcho()},
+		{name: "optional", echo: expect.WithEchoWait(time.Second)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				first := make(chan error, 1)
+				go func() { _, err := s.SendLine(t.Context(), "first"); first <- err }()
+				synctest.Wait() // the first write owns the writer until the peer reads
+				var r expect.Result
+				var err error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					r, err = s.Exchange(t.Context(), "show", []expect.Case{lit("prompt", "#")}, tt.echo)
+				}()
+				synctest.Wait()
+				p.say("show\r\nold#")
+				synctest.Wait()
+				p.hear("first\n")
+				if err := <-first; err != nil {
+					t.Fatal(err)
+				}
+				p.hear("show\n")
+				p.say("show\r\nnew#")
+				<-done
+				if err != nil || r.Output != "\r\nnew#" || !r.Sent || r.Written != 5 {
+					t.Fatalf("output %q sent=%t written=%d err=%v", r.Output, r.Sent, r.Written, err)
+				}
+			})
+		})
+	}
+}
+
+func TestExchange_EchoCanceledBeforeWrite(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		p.say("pending")
+		synctest.Wait()
+		if r, err := s.Poll(t.Context(), nil); !errors.Is(err, expect.ErrTimeout) || r.Before != "pending" {
+			t.Fatalf("prime input: %v %q", err, r.Before)
+		}
+		first := make(chan error, 1)
+		go func() { _, err := s.SendLine(t.Context(), "first"); first <- err }()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		r, err := s.Exchange(ctx, "show", nil, expect.WithEcho())
+		p.hear("first\n")
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || r.Sent || r.Written != 0 || r.Before != "pending" {
+			t.Fatalf("canceled: sent=%t written=%d pending=%q err=%v", r.Sent, r.Written, r.Before, err)
+		}
+		if _, err := s.Poll(t.Context(), []expect.Case{lit("pending", "pending")}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestExchange_EchoOutsideSearchWindow(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		go func() {
+			p.hear("show\n")
+			p.say("sh\r\now\r\nanswer#")
+		}()
+		r, err := s.Exchange(t.Context(), "show", []expect.Case{lit("outside", "answer"), lit("prompt", "#")}, expect.WithEcho(), expect.WithSearchWindow(1))
+		if err != nil || r.Name != "prompt" || r.Output != "\r\nanswer#" {
+			t.Fatalf("case %q output %q err=%v", r.Name, r.Output, err)
+		}
+	})
+}
+
+func TestExchange_EchoWithLiteralSeparator(t *testing.T) {
+	t.Parallel()
+	s, p := pipe(t)
+	go func() {
+		p.hear("a\x00b\n")
+		p.say("ab#\na\r\x00b\r\nanswer#")
+	}()
+	r, err := s.Exchange(t.Context(), "a\x00b", []expect.Case{lit("prompt", "#")}, expect.WithEcho())
+	if err != nil || r.Output != "\r\nanswer#" {
+		t.Fatalf("output %q, err=%v", r.Output, err)
+	}
 }

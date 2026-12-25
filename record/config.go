@@ -1,10 +1,12 @@
 package record
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -60,8 +62,14 @@ type Config struct {
 
 	// OpenSink opens a private destination for each configured format of a session.
 	// It may be called concurrently for different sessions. The recorder closes
-	// every successfully opened stream. When set, the destination owns retention.
+	// every successfully opened stream. The destination controls I/O latency
+	// and owns retention.
 	OpenSink func(session, label, format string, started time.Time) (io.WriteCloser, error) `env:"-"`
+	// OpenSinkContext opens a context-aware destination in place of OpenSink.
+	OpenSinkContext func(ctx context.Context, session, label, format string, started time.Time) (ContextSink, error) `env:"-"`
+	// SinkTimeout bounds each open, write and close through OpenSinkContext.
+	// The default is five seconds.
+	SinkTimeout time.Duration `env:"-"`
 	// Logger receives recording failures; nil discards them.
 	Logger *slog.Logger `env:"-"`
 	// Now is the clock; nil uses time.Now.
@@ -127,6 +135,15 @@ func (c Config) validate() error {
 	if c.MaxSizeMB < 0 || c.MaxAge < 0 {
 		return fmt.Errorf("%w: negative size or age", ErrConfig)
 	}
+	if int64(c.MaxSizeMB) > math.MaxInt64>>20 {
+		return fmt.Errorf("%w: size exceeds byte counter range", ErrConfig)
+	}
+	if c.OpenSink != nil && c.OpenSinkContext != nil {
+		return fmt.Errorf("%w: choose one sink opener", ErrConfig)
+	}
+	if c.SinkTimeout < 0 || (c.SinkTimeout > 0 && c.OpenSinkContext == nil) {
+		return fmt.Errorf("%w: sink timeout requires a context-aware opener and a positive duration", ErrConfig)
+	}
 	for _, f := range c.Formats {
 		if !f.Valid() {
 			return fmt.Errorf("%w: format %q", ErrConfig, string(f))
@@ -150,6 +167,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Now == nil {
 		c.Now = time.Now
+	}
+	if c.OpenSinkContext != nil && c.SinkTimeout == 0 {
+		c.SinkTimeout = 5 * time.Second
 	}
 	return c
 }

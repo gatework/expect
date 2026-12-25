@@ -1,11 +1,13 @@
 package record
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -46,7 +48,7 @@ func New(c Config) (*Recorder, error) {
 	}
 	c = c.withDefaults()
 	r := &Recorder{c: c}
-	if !c.Enabled || c.OpenSink != nil {
+	if !c.Enabled || r.custom() {
 		return r, nil
 	}
 	root, err := c.root()
@@ -66,7 +68,7 @@ func New(c Config) (*Recorder, error) {
 func Disabled() *Recorder { return &Recorder{c: Config{}.withDefaults()} }
 
 // Enabled reports whether transcripts are written.
-func (r *Recorder) Enabled() bool { return r.root != "" || r.c.Enabled && r.c.OpenSink != nil }
+func (r *Recorder) Enabled() bool { return r.root != "" || r.c.Enabled && r.custom() }
 
 // Dir returns the local transcript root, or "" for custom and disabled sinks.
 func (r *Recorder) Dir() string { return r.root }
@@ -74,13 +76,22 @@ func (r *Recorder) Dir() string { return r.root }
 // Open creates the transcript files of one session. With Required, a file
 // that cannot be created is an error; otherwise it is logged and skipped.
 func (r *Recorder) Open(m Meta) (*Transcript, error) {
+	return r.OpenContext(context.Background(), m)
+}
+
+// OpenContext creates a transcript, passing ctx to context-aware sink
+// openers. After opening, the transcript owns I/O and its deadlines.
+func (r *Recorder) OpenContext(ctx context.Context, m Meta) (*Transcript, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	t := &Transcript{required: r.c.Required, logger: r.c.Logger, now: r.c.Now}
 	if !r.Enabled() {
 		return t, nil
 	}
 	start := r.c.Now()
 	var base string
-	if r.c.OpenSink == nil {
+	if !r.custom() {
 		dir := filepath.Join(r.root, start.Format(dayLayout))
 		if err := os.MkdirAll(dir, dirMode); err != nil {
 			return t, t.fail(fmt.Errorf("record: create %s: %w", dir, err))
@@ -88,28 +99,54 @@ func (r *Recorder) Open(m Meta) (*Transcript, error) {
 		base = filepath.Join(dir, fmt.Sprintf("%s_%s_%s", sanitize(m.Label), start.Format(timeLayout), sanitize(m.Session)))
 	}
 	for _, f := range r.c.Formats {
-		path := ""
-		var out io.WriteCloser
-		var err error
-		if r.c.OpenSink == nil {
-			path = base + "." + string(f)
-			out, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
-		} else {
-			out, err = r.c.OpenSink(m.Session, m.Label, string(f), start)
-			if err == nil && out == nil {
-				err = errors.New("sink returned no writer")
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, t.Close())
 		}
+		out, path, err := r.openDestination(ctx, m, f, base, start)
 		if err == nil {
 			err = t.open(f, out, path, m, start, r.c.MaxSizeMB)
 		}
 		if err != nil {
 			if ferr := t.fail(fmt.Errorf("record: %s: %w", f, err)); ferr != nil {
-				return t, errors.Join(ferr, t.Close())
+				return t, t.Close() // Close preserves the first required failure
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, t.Close())
+	}
 	return t, nil
+}
+
+func (r *Recorder) custom() bool { return r.c.OpenSink != nil || r.c.OpenSinkContext != nil }
+
+func (r *Recorder) openDestination(ctx context.Context, m Meta, f Format, base string, start time.Time) (io.WriteCloser, string, error) {
+	switch {
+	case r.c.OpenSinkContext != nil:
+		ctx, cancel := context.WithTimeout(ctx, r.c.SinkTimeout)
+		defer cancel()
+		out, err := r.c.OpenSinkContext(ctx, m.Session, m.Label, string(f), start)
+		if err != nil {
+			return nil, "", &sinkError{op: "open", cause: err}
+		}
+		if missingSink(out) {
+			return nil, "", errors.New("sink returned no writer")
+		}
+		return &timedSink{dst: out, timeout: r.c.SinkTimeout}, "", nil
+	case r.c.OpenSink != nil:
+		out, err := r.c.OpenSink(m.Session, m.Label, string(f), start)
+		if err != nil {
+			return nil, "", &sinkError{op: "open", cause: err}
+		}
+		if missingSink(out) {
+			return nil, "", errors.New("sink returned no writer")
+		}
+		return privateSink{out}, "", nil
+	default:
+		path := base + "." + string(f)
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
+		return out, path, err
+	}
 }
 
 // prune removes day directories that ended more than MaxAge ago. Only
@@ -153,4 +190,32 @@ func sanitize(s string) string {
 		return out
 	}
 	return "session"
+}
+
+// An opener can return a typed nil pointer inside a non-nil interface.
+func missingSink(dst any) bool {
+	v := reflect.ValueOf(dst)
+	return !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil()
+}
+
+// privateSink keeps application errors available to errors.Is without
+// disclosing storage details in logs or returned error messages.
+type privateSink struct{ dst io.WriteCloser }
+
+func (s privateSink) Write(p []byte) (int, error) {
+	n, err := s.dst.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return n, &sinkError{op: "write", cause: err}
+	}
+	return n, nil
+}
+
+func (s privateSink) Close() error {
+	if err := s.dst.Close(); err != nil {
+		return &sinkError{op: "close", cause: err}
+	}
+	return nil
 }

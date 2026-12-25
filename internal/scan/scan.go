@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"regexp"
-	"regexp/syntax"
 	"slices"
 	"unicode"
 	"unicode/utf8"
@@ -26,26 +25,31 @@ const (
 	kindRegexp
 	kindAll
 	kindStarLiteral
+	kindEcho
 )
 
 // Matcher is an immutable compiled text pattern.
 type Matcher struct {
-	kind      kind
-	lit       []byte         // literal or line text
-	fold      bool           // case-insensitive literal or line
-	re        *regexp.Regexp // regexp, or the folded form of a literal
-	lineLocal bool           // re can never match across a '\n'
-	req       []byte         // bytes every match of re contains; nil when unknown
-	reqFold   bool           // req is lower-case ASCII compared case-insensitively
-	parts     []*Matcher     // conjunction members
+	kind        kind
+	fold        bool           // case-insensitive literal or line
+	lineLocal   bool           // re can never match across a '\n'
+	leftContext bool           // a regexp assertion can inspect the preceding rune
+	reqFold     bool           // req is lower-case ASCII compared case-insensitively
+	padding     int            // trailing blanks required by Line
+	lit         []byte         // literal or line text
+	re          *regexp.Regexp // regexp, or the folded form of a literal
+	req         []byte         // bytes every match of re contains; nil when unknown
+	parts       []*Matcher     // conjunction members
+	fallback    []int          // prefix lengths for command echoes
 }
 
 // Match locates a match in the searched buffer. Offsets are half-open and
 // relative to the start of that buffer.
 type Match struct {
 	Start, End int
-	// Groups holds submatch offset pairs, group 0 first; an unmatched
-	// group is -1, -1. Literals, lines and conjunctions have group 0 only.
+	// Groups holds regexp submatch offset pairs, group 0 first. It is
+	// optional when only Start and End are needed. Unmatched groups
+	// are -1, -1. The caller owns the slice.
 	Groups []int
 }
 
@@ -57,14 +61,19 @@ type Limits struct {
 	// Window, when positive, restricts the search to the last Window bytes.
 	// The window start is then treated as the start of text.
 	Window int
+	// After skips earlier, non-overlapping previews without creating a
+	// new start of text for regexp assertions.
+	After int
 }
 
 // State is per-wait search progress for one Matcher. The zero value starts
 // at the beginning of the buffer.
 type State struct {
 	from    int
+	echoLen int
 	reqFrom int // no occurrence of the required literal starts before it
 	parts   []State
+	batch   *regexpBatch
 }
 
 // Literal matches text byte for byte, or case-insensitively when fold is set.
@@ -78,11 +87,12 @@ func Literal(text []byte, fold bool) (*Matcher, error) {
 		if err != nil {
 			return nil, err
 		}
-		m.re, m.lineLocal = re, !bytes.ContainsRune(text, '\n')
-		m.req, m.reqFold = requiredLiteral(re)
+		m.setRegexp(re)
 	}
 	return m, nil
 }
+
+const linePadding = " \t\x00"
 
 // Line matches text as the final line of the buffer: it must start the
 // buffer or follow CR or LF, and only spaces, tabs or NULs may follow it.
@@ -93,14 +103,15 @@ func Line(text []byte, fold bool) (*Matcher, error) {
 	if bytes.ContainsAny(text, "\r\n") {
 		return nil, ErrLineBreak
 	}
-	return &Matcher{kind: kindLine, lit: slices.Clone(text), fold: fold}, nil
+	padding := len(text) - len(bytes.TrimRight(text, linePadding))
+	return &Matcher{kind: kindLine, lit: slices.Clone(text), fold: fold, padding: padding}, nil
 }
 
 // Regexp searches with re, which the Matcher borrows: re must not be
 // changed (for example with Longest) afterwards.
 func Regexp(re *regexp.Regexp) *Matcher {
-	m := &Matcher{kind: kindRegexp, re: re, lineLocal: isLineLocal(re)}
-	m.req, m.reqFold = requiredLiteral(re)
+	m := &Matcher{kind: kindRegexp}
+	m.setRegexp(re)
 	return m
 }
 
@@ -144,6 +155,17 @@ func (m *Matcher) MatchesEmpty() bool {
 // Find returns the earliest match in buf. st records progress so a later
 // Find on buf with bytes appended resumes; Reset st after consuming.
 func (m *Matcher) Find(buf []byte, st *State, lim Limits) (Match, bool) {
+	if lim.After > 0 && m.kind != kindAll {
+		if lim.After >= len(buf) {
+			return Match{}, false
+		}
+		if lim.After > windowStart(0, len(buf), lim.Window) {
+			if m.leftContext {
+				return m.nextRegexp(buf, st, lim)
+			}
+			lim.Window = len(buf) - lim.After
+		}
+	}
 	switch m.kind {
 	case kindLiteral:
 		if m.fold {
@@ -156,6 +178,8 @@ func (m *Matcher) Find(buf []byte, st *State, lim Limits) (Match, bool) {
 		return m.findRegexp(buf, st, lim)
 	case kindAll:
 		return m.findAll(buf, st, lim)
+	case kindEcho:
+		return m.findEcho(buf, st)
 	case kindStarLiteral:
 		return m.findStarLiteral(buf, st, lim)
 	}
@@ -165,9 +189,17 @@ func (m *Matcher) Find(buf []byte, st *State, lim Limits) (Match, bool) {
 // Hold returns the offset of the shortest suffix of buf that could still
 // begin a match once more bytes arrive. Bytes before it can never be part
 // of a future match. A pattern that may span lines returns 0.
-func (m *Matcher) Hold(buf []byte) int {
+func (m *Matcher) Hold(buf []byte, window int) int {
+	// A sliding window can turn the middle of a previous line into
+	// the start of text, changing a ^ or word-boundary assertion.
+	if m.leftContext && window > 0 {
+		return max(0, len(buf)-window)
+	}
 	switch m.kind {
 	case kindLiteral:
+		if m.fold && len(m.req) != len(m.lit) {
+			return len(buf) - foldedPrefixSuffix(buf, m.lit)
+		}
 		return len(buf) - prefixSuffix(buf, m.lit, m.fold)
 	case kindLine:
 		return bytes.LastIndexAny(buf, "\r\n") + 1
@@ -176,21 +208,44 @@ func (m *Matcher) Hold(buf []byte) int {
 			return 0
 		}
 		return bytes.LastIndexByte(buf, '\n') + 1
-	case kindStarLiteral:
-		return 0 // the match starts at the buffer start
+	case kindStarLiteral, kindEcho:
+		return 0
 	case kindAll:
 		hold := len(buf)
 		for _, p := range m.parts {
-			hold = min(hold, p.Hold(buf))
+			hold = min(hold, p.holdPart(buf, window))
+			if hold == 0 {
+				break
+			}
 		}
 		return hold
 	}
 	return 0
 }
 
+// holdPart also retains a completed part while the other parts of All
+// are still missing. Keep the line context of regexp assertions such as
+// word boundaries. Line and nested All already retain what they need.
+func (m *Matcher) holdPart(buf []byte, window int) int {
+	switch m.kind {
+	case kindLiteral:
+		if mt, ok := m.Find(buf, &State{}, Limits{}); ok {
+			return mt.Start
+		}
+	case kindRegexp:
+		if m.lineLocal {
+			if mt, ok := m.Find(buf, &State{}, Limits{}); ok {
+				return bytes.LastIndexByte(buf[:mt.Start], '\n') + 1
+			}
+		}
+	case kindLine, kindStarLiteral, kindAll, kindEcho:
+	}
+	return m.Hold(buf, window)
+}
+
 // Reset forgets all progress; call it after the buffer was consumed.
 func (s *State) Reset() {
-	s.from, s.reqFrom = 0, 0
+	s.from, s.reqFrom, s.echoLen, s.batch = 0, 0, 0, nil
 	for i := range s.parts {
 		s.parts[i].Reset()
 	}
@@ -206,7 +261,7 @@ func (m *Matcher) findStarLiteral(buf []byte, st *State, lim Limits) (Match, boo
 		return Match{}, false
 	}
 	end := start + i + len(m.lit)
-	return Match{Start: start, End: end, Groups: []int{start, end}}, true
+	return Match{Start: start, End: end}, true
 }
 
 func (m *Matcher) findLiteral(buf []byte, st *State, lim Limits) (Match, bool) {
@@ -214,7 +269,7 @@ func (m *Matcher) findLiteral(buf []byte, st *State, lim Limits) (Match, bool) {
 	if i := bytes.Index(buf[start:], m.lit); i >= 0 {
 		s := start + i
 		st.from = s
-		return Match{Start: s, End: s + len(m.lit), Groups: []int{s, s + len(m.lit)}}, true
+		return Match{Start: s, End: s + len(m.lit)}, true
 	}
 	st.from = max(start, len(buf)-len(m.lit)+1)
 	return Match{}, false
@@ -222,19 +277,23 @@ func (m *Matcher) findLiteral(buf []byte, st *State, lim Limits) (Match, bool) {
 
 func (m *Matcher) findLine(buf []byte, window int) (Match, bool) {
 	base := windowStart(0, len(buf), window)
-	end := base + len(bytes.TrimRight(buf[base:], " \t\x00"))
-	s := end - len(m.lit)
-	if s < base {
+	end := base + len(bytes.TrimRight(buf[base:], linePadding)) + m.padding
+	if end > len(buf) {
 		return Match{}, false
 	}
-	text := buf[s:end]
-	if m.fold && !bytes.EqualFold(text, m.lit) || !m.fold && !bytes.Equal(text, m.lit) {
+	s := end - len(m.lit)
+	if m.fold {
+		s = base + bytes.LastIndexAny(buf[base:end], "\r\n") + 1
+		if !bytes.EqualFold(buf[s:end], m.lit) {
+			return Match{}, false
+		}
+	} else if s < base || !bytes.Equal(buf[s:end], m.lit) {
 		return Match{}, false
 	}
 	if s > 0 && buf[s-1] != '\n' && buf[s-1] != '\r' {
 		return Match{}, false
 	}
-	return Match{Start: s, End: len(buf), Groups: []int{s, len(buf)}}, true
+	return Match{Start: s, End: len(buf)}, true
 }
 
 func (m *Matcher) findRegexp(buf []byte, st *State, lim Limits) (Match, bool) {
@@ -242,31 +301,81 @@ func (m *Matcher) findRegexp(buf []byte, st *State, lim Limits) (Match, bool) {
 	if !lim.Final {
 		end = completeUTF8(buf)
 	}
-	from := 0
-	if m.lineLocal {
-		from = min(st.from, end)
-	}
-	start := windowStart(from, end, lim.Window)
 	if !m.required(buf[:end], st, lim.Window) {
-		if m.lineLocal {
-			st.from = max(start, bytes.LastIndexByte(buf[:end], '\n')+1)
-		}
 		return Match{}, false
+	}
+	// Incomplete UTF-8 still occupies space in the byte window. Delay
+	// searching those bytes without admitting older ones at the front.
+	start := min(end, windowStart(st.from, len(buf), lim.Window))
+	// A line-local match cannot start on a line before its first
+	// required literal. Locate that line only on a prefilter hit, so
+	// misses never rescan an unterminated line for every new chunk.
+	if m.lineLocal && st.reqFrom > start {
+		start += bytes.LastIndexByte(buf[start:st.reqFrom], '\n') + 1
 	}
 	loc := m.re.FindSubmatchIndex(buf[start:end])
 	if loc == nil {
-		if m.lineLocal {
-			st.from = max(start, bytes.LastIndexByte(buf[:end], '\n')+1)
+		// A sliding window can put the start of text inside a previously
+		// rejected line and change a ^ or word-boundary assertion.
+		if m.lineLocal && lim.Window == 0 {
+			st.from = start + bytes.LastIndexByte(buf[start:end], '\n') + 1
+			st.reqFrom = max(st.reqFrom, st.from)
 		}
 		return Match{}, false
 	}
 	st.from = start
+	return regexpMatch(loc, start), true
+}
+
+func regexpMatch(loc []int, start int) Match {
 	for i := range loc {
 		if loc[i] >= 0 {
 			loc[i] += start
 		}
 	}
-	return Match{Start: loc[0], End: loc[1], Groups: loc}, true
+	return Match{Start: loc[0], End: loc[1], Groups: loc}
+}
+
+// A regexp that uses ^ or a word boundary must see the real window
+// start. FindAll preserves this context and the regexp's Longest mode.
+// Keep the remaining matches only until the input changes or is consumed.
+type regexpBatch struct {
+	start, end int
+	limit      int
+	matches    [][]int
+}
+
+func (m *Matcher) nextRegexp(buf []byte, st *State, lim Limits) (Match, bool) {
+	end := len(buf)
+	if !lim.Final {
+		end = completeUTF8(buf)
+	}
+	start := min(end, windowStart(0, len(buf), lim.Window))
+	b := st.batch
+	if b == nil || b.start != start || b.end != end {
+		b = &regexpBatch{start: start, end: end, limit: 8}
+		st.batch = b
+	}
+	for {
+		for len(b.matches) > 0 {
+			loc := b.matches[0]
+			if loc[0]+start >= lim.After {
+				return regexpMatch(slices.Clone(loc), start), true
+			}
+			b.matches = b.matches[1:]
+		}
+		// Most previews stop after one or two hits. Avoid materializing
+		// every possible capture before a case limit or handler can stop us.
+		if b.limit == 0 {
+			return Match{}, false
+		}
+		b.matches = m.re.FindAllSubmatchIndex(buf[start:end], b.limit)
+		if len(b.matches) < b.limit {
+			b.limit = 0
+		} else {
+			b.limit *= 2
+		}
+	}
 }
 
 func (m *Matcher) findAll(buf []byte, st *State, lim Limits) (Match, bool) {
@@ -281,166 +390,7 @@ func (m *Matcher) findAll(buf []byte, st *State, lim Limits) (Match, bool) {
 		}
 		start, end = min(start, pm.Start), max(end, pm.End)
 	}
-	return Match{Start: start, End: end, Groups: []int{start, end}}, true
-}
-
-// required reports whether buf may hold a match: without the required
-// literal no match exists, so the regexp need not run. It resumes where
-// the previous search on the growing buffer stopped.
-func (m *Matcher) required(buf []byte, st *State, window int) bool {
-	if m.req == nil {
-		return true
-	}
-	from := windowStart(st.reqFrom, len(buf), window)
-	var i int
-	if m.reqFold {
-		i = indexFoldASCII(buf[from:], m.req)
-	} else {
-		i = bytes.Index(buf[from:], m.req)
-	}
-	if i < 0 {
-		st.reqFrom = max(from, len(buf)-len(m.req)+1)
-		return false
-	}
-	st.reqFrom = from + i
-	return true
-}
-
-// indexFoldASCII returns the first offset where s equals the lower-case
-// ASCII lit ignoring ASCII case, or -1. When lit holds a byte with no
-// case (a digit, space or punctuation), candidates are found with the
-// vectorized bytes.IndexByte on it.
-func indexFoldASCII(s, lit []byte) int {
-	k := anchor(lit)
-	if k < 0 {
-		first := lit[0]
-		for i := 0; i+len(lit) <= len(s); i++ {
-			if lowerASCII(s[i]) == first && equalFoldASCII(s[i:i+len(lit)], lit) {
-				return i
-			}
-		}
-		return -1
-	}
-	for from := k; from < len(s); {
-		j := bytes.IndexByte(s[from:], lit[k])
-		if j < 0 {
-			return -1
-		}
-		at := from + j - k // candidate start
-		if at+len(lit) > len(s) {
-			return -1
-		}
-		if equalFoldASCII(s[at:at+len(lit)], lit) {
-			return at
-		}
-		from += j + 1
-	}
-	return -1
-}
-
-// anchor returns the index of a byte of lit that has no case, preferring
-// one rarer than a space, or -1.
-func anchor(lit []byte) int {
-	best := -1
-	for i, c := range lit {
-		if lowerASCII(c) != c || 'a' <= c && c <= 'z' {
-			continue
-		}
-		if c != ' ' {
-			return i
-		}
-		if best < 0 {
-			best = i
-		}
-	}
-	return best
-}
-
-func equalFoldASCII(a, lower []byte) bool {
-	for i, c := range lower {
-		if lowerASCII(a[i]) != c {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerASCII(c byte) byte {
-	if 'A' <= c && c <= 'Z' {
-		return c + 'a' - 'A'
-	}
-	return c
-}
-
-// requiredLiteral returns the longest literal that every match of re
-// contains, found along the top-level concatenation. A case-folded literal
-// keeps only runes whose whole fold orbit is ASCII, lower-cased, so a
-// byte-wise ASCII comparison is exact. Literal U+FFFD is skipped because
-// it also matches invalid UTF-8 input.
-func requiredLiteral(re *regexp.Regexp) ([]byte, bool) {
-	t, err := syntax.Parse(re.String(), syntax.Perl)
-	if err != nil {
-		return nil, false
-	}
-	var best []byte
-	var bestFold bool
-	consider := func(seg []byte, fold bool) {
-		if len(seg) > len(best) {
-			best, bestFold = seg, fold
-		}
-	}
-	var walk func(r *syntax.Regexp)
-	walk = func(r *syntax.Regexp) {
-		switch r.Op { //nolint:exhaustive // only operators whose operand every match contains
-		case syntax.OpCapture, syntax.OpPlus:
-			walk(r.Sub[0])
-		case syntax.OpRepeat:
-			if r.Min >= 1 {
-				walk(r.Sub[0])
-			}
-		case syntax.OpConcat:
-			for _, sub := range r.Sub {
-				walk(sub)
-			}
-		case syntax.OpLiteral:
-			fold := r.Flags&syntax.FoldCase != 0
-			var seg []byte
-			for _, c := range r.Rune {
-				if ok, lower := literalRune(c, fold); ok {
-					seg = utf8.AppendRune(seg, lower)
-					continue
-				}
-				consider(seg, fold)
-				seg = nil
-			}
-			consider(seg, fold)
-		}
-	}
-	walk(t)
-	return best, bestFold
-}
-
-// literalRune reports whether c can take part in a required literal and
-// returns the form to search for.
-func literalRune(c rune, fold bool) (bool, rune) {
-	if c == utf8.RuneError {
-		return false, c
-	}
-	if !fold {
-		return true, c
-	}
-	for f := unicode.SimpleFold(c); ; f = unicode.SimpleFold(f) {
-		if f >= utf8.RuneSelf {
-			return false, c
-		}
-		if f == c {
-			break
-		}
-	}
-	if c >= utf8.RuneSelf {
-		return false, c
-	}
-	return true, rune(lowerASCII(byte(c)))
+	return Match{Start: start, End: end}, true
 }
 
 func windowStart(from, end, window int) int {
@@ -462,6 +412,45 @@ func prefixSuffix(buf, lit []byte, fold bool) int {
 	return 0
 }
 
+// foldedPrefixSuffix handles folds with different UTF-8 widths and a
+// possible unfinished rune at the end of buf.
+func foldedPrefixSuffix(buf, lit []byte) int {
+	end := completeUTF8(buf)
+	for start := max(0, len(buf)-utf8.RuneCount(lit)*utf8.UTFMax+1); start <= end; start++ {
+		head, want := buf[start:end], lit
+		for len(head) > 0 && len(want) > 0 {
+			_, n := utf8.DecodeRune(head)
+			_, m := utf8.DecodeRune(want)
+			if !bytes.EqualFold(head[:n], want[:m]) {
+				break
+			}
+			head, want = head[n:], want[m:]
+		}
+		if len(head) == 0 && len(want) > 0 && canCompleteFold(buf[end:], want) {
+			return len(buf) - start
+		}
+	}
+	return 0
+}
+
+func canCompleteFold(partial, want []byte) bool {
+	r, _ := utf8.DecodeRune(want)
+	if len(partial) == 0 || r == utf8.RuneError {
+		return true // an incomplete sequence can also become invalid
+	}
+	var b [utf8.UTFMax]byte
+	for folded := r; ; {
+		n := utf8.EncodeRune(b[:], folded)
+		if bytes.HasPrefix(b[:n], partial) {
+			return true
+		}
+		folded = unicode.SimpleFold(folded)
+		if folded == r {
+			return false
+		}
+	}
+}
+
 // completeUTF8 returns the length of buf without a trailing incomplete
 // UTF-8 sequence.
 func completeUTF8(buf []byte) int {
@@ -476,33 +465,4 @@ func completeUTF8(buf []byte) int {
 		return i
 	}
 	return n
-}
-
-// isLineLocal reports whether re provably never matches across a '\n' and
-// never anchors at the start of text, so a search may resume at the start
-// of the last line.
-func isLineLocal(re *regexp.Regexp) bool {
-	t, err := syntax.Parse(re.String(), syntax.Perl)
-	if err != nil {
-		return false
-	}
-	return !crossesLines(t)
-}
-
-func crossesLines(r *syntax.Regexp) bool {
-	switch r.Op { //nolint:exhaustive // only operators that can consume '\n' or anchor at text start matter
-	case syntax.OpBeginText, syntax.OpAnyChar:
-		return true
-	case syntax.OpLiteral:
-		if slices.Contains(r.Rune, '\n') {
-			return true
-		}
-	case syntax.OpCharClass:
-		for i := 0; i+1 < len(r.Rune); i += 2 {
-			if r.Rune[i] <= '\n' && '\n' <= r.Rune[i+1] {
-				return true
-			}
-		}
-	}
-	return slices.ContainsFunc(r.Sub, crossesLines)
 }

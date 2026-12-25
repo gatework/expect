@@ -4,11 +4,12 @@
 package expecttest
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -54,14 +55,14 @@ func Hangup() Step { return Step{kind: stepHangup} }
 
 // Peer is a running script.
 type Peer struct {
-	tb    testing.TB
+	stop  <-chan struct{}
 	conn  net.Conn
 	steps []Step
 	wg    sync.WaitGroup
 	mu    sync.Mutex // guards err and at
 	err   error
 	at    int
-	extra bytes.Buffer
+	extra int64
 }
 
 // Pipe returns a Session connected to a peer that plays steps. At cleanup
@@ -75,7 +76,7 @@ func Pipe(tb testing.TB, steps []Step, opts ...expect.SessionOption) (*expect.Se
 	if err != nil {
 		tb.Fatal(err)
 	}
-	p := &Peer{tb: tb, conn: remote, steps: steps}
+	p := &Peer{stop: tb.Context().Done(), conn: remote, steps: slices.Clone(steps)}
 	p.wg.Go(p.play)
 	tb.Cleanup(func() {
 		tb.Helper()
@@ -99,8 +100,8 @@ func (p *Peer) Err() error {
 	if p.at < len(p.steps) {
 		return fmt.Errorf("script stopped at step %d of %d", p.at+1, len(p.steps))
 	}
-	if p.extra.Len() > 0 {
-		return fmt.Errorf("session sent %q after the script ended", p.extra.String())
+	if p.extra > 0 {
+		return fmt.Errorf("session sent %d extra bytes after the script ended", p.extra)
 	}
 	return nil
 }
@@ -116,6 +117,7 @@ func (p *Peer) play() {
 	for i, st := range p.steps {
 		if err := p.step(st); err != nil {
 			p.fail(fmt.Errorf("step %d: %w", i+1, err))
+			_ = p.conn.Close() // release a sender blocked on a rejected step
 			return
 		}
 		p.mu.Lock()
@@ -134,61 +136,93 @@ func (p *Peer) step(st Step) error {
 		_, err := io.WriteString(p.conn, st.text)
 		return err
 	case stepHear:
-		got := make([]byte, len(st.text))
-		n, err := io.ReadFull(p.conn, got)
-		if string(got[:n]) != st.text {
-			return fmt.Errorf("heard %q, want %q", got[:n], st.text)
-		}
-		return err
+		return p.hear(st.text)
 	case stepHearMasked:
 		return p.hearMasked(st.text)
 	case stepPause:
-		time.Sleep(st.d)
-		return nil
+		select {
+		case <-time.After(st.d):
+			return nil
+		case <-p.stop:
+			return context.Canceled
+		}
 	case stepHangup:
 		return p.conn.Close()
 	}
 	return errors.New("unknown step")
 }
 
-// hearMasked reads the literal parts of text exactly and lets each mask
-// absorb the bytes up to the next literal part.
-func (p *Peer) hearMasked(text string) error {
-	parts := strings.Split(text, expect.Mask)
-	var heard []byte
-	one := make([]byte, 1)
-	for i, part := range parts {
-		if i > 0 {
-			// A mask: read until part follows, or a line ending at the end.
-			end := []byte(part)
-			if part == "" {
-				end = []byte("\n")
-			}
-			for !bytes.HasSuffix(heard, end) {
-				if _, err := io.ReadFull(p.conn, one); err != nil {
-					return fmt.Errorf("heard %q, want %q: %w", heard, text, err)
-				}
-				heard = append(heard, one[0])
-			}
-			continue
-		}
-		got := make([]byte, len(part))
-		n, err := io.ReadFull(p.conn, got)
-		heard = append(heard, got[:n]...)
-		if err != nil || string(got) != part {
-			return fmt.Errorf("heard %q, want %q", heard, text)
+// hear reports where a replay diverged without logging either payload.
+func (p *Peer) hear(text string) error {
+	got := make([]byte, len(text))
+	n, err := io.ReadFull(p.conn, got)
+	if err != nil {
+		return fmt.Errorf("read %d of %d bytes: %w", n, len(text), err)
+	}
+	for i, b := range got {
+		if b != text[i] {
+			return fmt.Errorf("input mismatch at byte %d", i)
 		}
 	}
 	return nil
 }
 
-// drain records anything the session sends after the script ended.
+// hearMasked matches each delimiter only against bytes following its mask.
+func (p *Peer) hearMasked(text string) error {
+	head, rest, masked := strings.Cut(text, expect.Mask)
+	if err := p.hear(head); err != nil {
+		return err
+	}
+	for masked {
+		var end string
+		end, rest, masked = strings.Cut(rest, expect.Mask)
+		if end == "" {
+			if masked {
+				continue // adjacent masks are a single wildcard
+			}
+			end = "\n"
+		}
+		if err := p.readThrough(end); err != nil {
+			return fmt.Errorf("masked input missing delimiter: %w", err)
+		}
+	}
+	return nil
+}
+
+// readThrough consumes up to the first occurrence of the nonempty end.
+// A KMP prefix table handles overlapping delimiters in linear time. No
+// secret is retained and no byte of the next step is read ahead.
+func (p *Peer) readThrough(end string) error {
+	prefix := make([]int, len(end))
+	advance := func(n int, b byte) int {
+		for n > 0 && end[n] != b {
+			n = prefix[n-1]
+		}
+		if end[n] == b {
+			n++
+		}
+		return n
+	}
+	for i := 1; i < len(end); i++ {
+		prefix[i] = advance(prefix[i-1], end[i])
+	}
+	var one [1]byte
+	for n := 0; n < len(end); {
+		if _, err := io.ReadFull(p.conn, one[:]); err != nil {
+			return err
+		}
+		n = advance(n, one[0])
+	}
+	return nil
+}
+
+// drain counts unexpected bytes without keeping the session contents.
 func (p *Peer) drain() {
 	buf := make([]byte, 512)
 	for {
 		n, err := p.conn.Read(buf)
 		p.mu.Lock()
-		p.extra.Write(buf[:n])
+		p.extra += int64(n)
 		p.mu.Unlock()
 		if err != nil {
 			return
@@ -220,13 +254,13 @@ type logWriter struct {
 func (w *logWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, c := range string(p) {
+	for _, c := range p {
 		if c == '\n' {
 			w.tb.Log(w.line.String())
 			w.line.Reset()
 			continue
 		}
-		w.line.WriteRune(c)
+		w.line.WriteByte(c)
 	}
 	return len(p), nil
 }

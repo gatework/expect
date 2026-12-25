@@ -45,20 +45,17 @@ func (st Stats) Idle(now time.Time) time.Duration {
 
 // lifecycle is the end state and the counters of a session.
 type lifecycle struct {
-	opened   time.Time
-	ended    chan struct{} // closed when the session can no longer receive
-	endOnce  sync.Once
-	cause    error // why it ended; written before ended closes
-	lastRx   atomic.Int64
-	lastTx   atomic.Int64
-	rxBytes  atomic.Int64
-	txBytes  atomic.Int64
-	waits    atomic.Int64
-	failures atomic.Int64
-	bg       sync.WaitGroup // keepalive
-	// keeping is closed when the running keepalive releases the input;
-	// nil when none runs.
-	keeping atomic.Pointer[chan struct{}]
+	opened        time.Time
+	ended         chan struct{} // closed when the session can no longer receive
+	endOnce       sync.Once
+	cause         error // why it ended; written before ended closes
+	lastRx        atomic.Int64
+	lastTx        atomic.Int64
+	rxBytes       atomic.Int64
+	txBytes       atomic.Int64
+	waits         atomic.Int64
+	failures      atomic.Int64
+	keepaliveDone chan struct{} // nil when keepalive is disabled
 }
 
 func newLifecycle() lifecycle {
@@ -136,21 +133,21 @@ func unixTime(ns int64) time.Time {
 // warns once when the transport does not interrupt its Read, which would
 // otherwise make Close hang without a trace.
 func (s *Session) joinPump(ctx context.Context) {
-	done := make(chan struct{})
-	go func() {
-		s.pump.Wait()
-		close(done)
-	}()
+	select {
+	case <-s.pumpDone:
+		return
+	default:
+	}
 	t := time.NewTimer(closeStuckAfter)
 	defer t.Stop()
 	select {
-	case <-done:
+	case <-s.pumpDone:
 		return
 	case <-t.C:
 		s.log.LogAttrs(ctx, slog.LevelWarn, "expect: transport read did not return after close",
 			slog.Duration("waited", closeStuckAfter))
 	}
-	<-done
+	<-s.pumpDone
 }
 
 // logOpened and logClosed bracket a session in the log at Info, so one
@@ -189,6 +186,7 @@ func (s *Session) logClosed(ctx context.Context, closeErr error) {
 // caller has yet to read.
 // ctx is the session scope, which ends at Close.
 func (s *Session) keepalive(ctx context.Context, interval time.Duration) {
+	defer close(s.life.keepaliveDone)
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -200,43 +198,12 @@ func (s *Session) keepalive(ctx context.Context, interval time.Duration) {
 		if s.Stats().Idle(time.Now()) < interval {
 			continue
 		}
-		// Announce the keepalive before taking the input, so a receiver
-		// that loses the race waits for it instead of failing.
-		done := make(chan struct{})
-		s.life.keeping.Store(&done)
-		if !s.busy.CompareAndSwap(false, true) {
-			s.life.keeping.Store(nil)
-			close(done)
-			continue // a receiver is active
+		l := s.tryKeepaliveLease()
+		if l == nil {
+			continue
 		}
-		l := &lease{s: s, wake: make(chan struct{}, 1), held: true}
-		s.in.attach(l.wake)
 		s.keepaliveOnce(ctx, l)
 		l.release()
-		s.life.keeping.Store(nil)
-		close(done)
-	}
-}
-
-// afterKeepalive waits for a running keepalive to release the input and
-// takes it, so a receiver never fails with ErrBusy because of one. It
-// reports false when the input is held by a real receiver.
-func (s *Session) afterKeepalive(ctx context.Context) bool {
-	for {
-		ch := s.life.keeping.Load()
-		if ch == nil {
-			return false
-		}
-		select {
-		case <-*ch:
-		case <-ctx.Done():
-			return false
-		case <-s.done:
-			return false
-		}
-		if s.busy.CompareAndSwap(false, true) {
-			return true
-		}
 	}
 }
 
@@ -248,25 +215,24 @@ func (s *Session) keepaliveOnce(ctx context.Context, l *lease) {
 	default:
 		return // a foreground writer is active, even if it is between bytes
 	}
+	// Keep foreground sends out of the drain window so we cannot discard
+	// their replies along with the keepalive response.
+	defer s.releaseWriter()
 	l.pull()
-	if len(s.rx) > s.o.bufferLimit || l.ended() {
-		s.releaseWriter()
+	if l.overLimit() || l.ended() {
 		return
 	}
-	_, err := s.sendLocked(ctx, []byte(s.o.lineEnding), 0, nil)
-	s.releaseWriter()
-	if err != nil {
+	if n, err := s.sendLocked(ctx, []byte(s.o.lineEnding), sendOptions{}); err != nil || n == 0 {
 		return
 	}
+	// Drop new chunks straight from the inbox. A large reply must not
+	// end the drain early or disturb pending input and terminal state.
+	l.draining = true
 	o := matchOptions{timeout: keepaliveBound, idle: keepaliveQuiet}
-	pending, filter, version, rewrites := s.rx, s.vt, s.version, s.rewrites
-	s.rx = nil
-	s.vt.Reset()
 	m := newMember(l, nil, o)
 	m.skipSessionRules = true
 	w := newWaiter(o, l.wake, m)
 	_, _, _ = w.run(ctx)
-	dropped := len(s.rx)
-	s.rx, s.vt, s.version, s.rewrites = pending, filter, version, rewrites
-	s.log.LogAttrs(ctx, slog.LevelDebug, "expect: keepalive", slog.Int("discarded", dropped))
+	s.log.LogAttrs(ctx, slog.LevelDebug, "expect: keepalive", slog.Int("discarded", l.discarded))
+	s.checkDiagnostic()
 }

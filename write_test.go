@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -67,6 +68,26 @@ func TestQueuedSendHonorsDeadline(t *testing.T) {
 		peer.hear("first")
 		if err := <-first; err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestSession_EmptySend(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		start := time.Now()
+		if n, err := s.Send(t.Context(), ""); err != nil || n != 0 || !time.Now().Equal(start) {
+			t.Fatalf("empty send returned %d, %v after %v", n, err, time.Since(start))
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := s.Send(ctx, ""); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled empty send: %v", err)
+		}
+		go p.hear("\n")
+		if n, err := s.SendLine(t.Context(), ""); err != nil || n != 1 {
+			t.Fatalf("empty line returned %d, %v", n, err)
 		}
 	})
 }
@@ -200,6 +221,37 @@ func (c *chunkWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type cancelingDeadlineConn struct {
+	*chunkWriter
+	cancel context.CancelFunc
+}
+
+func (c *cancelingDeadlineConn) SetWriteDeadline(d time.Time) error {
+	if !d.IsZero() && c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
+	}
+	return nil
+}
+
+func TestSession_CancellationBeforeWriteAdmission(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := &cancelingDeadlineConn{chunkWriter: &chunkWriter{chunkConn: newChunkConn(nil)}, cancel: cancel}
+	s, err := expect.NewSession(c, expect.WithoutRecording())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if n, err := s.Send(ctx, "canceled"); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("send returned %d, %v", n, err)
+	}
+	if n, err := s.Send(t.Context(), "next"); n != 4 || err != nil || !slices.Equal(c.writes, []string{"next"}) {
+		t.Fatalf("next send returned %d, %v after writes %v", n, err, c.writes)
+	}
+}
+
 func TestSession_SendSlowChunks(t *testing.T) {
 	t.Parallel()
 	c := &chunkWriter{chunkConn: newChunkConn(nil)}
@@ -229,6 +281,49 @@ func TestSession_PacedWritten(t *testing.T) {
 	}
 }
 
+func TestSession_SendAndRecordingFailure(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		cancel  bool
+		written int
+		want    error
+	}{
+		{name: "before admission", cancel: true, want: context.Canceled},
+		{name: "partial write", written: 1, want: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sink := &recordFailureSink{err: errors.New("recording unavailable")}
+			c := &chunkWriter{chunkConn: newChunkConn(nil), failAt: 1}
+			s, err := expect.NewSession(c, expect.WithRecorder(requiredRecorder(t, record.FormatJSONL, sink)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sink.fail.Store(true)
+			n, err := s.SendPaced(ctx, "ab", func(int) time.Duration {
+				if tt.cancel {
+					cancel()
+				}
+				return 0
+			})
+			if n != tt.written || !errors.Is(err, tt.want) || !errors.Is(err, sink.err) {
+				t.Errorf("SendPaced returned %d, %v, want %d and both failures", n, err, tt.written)
+			}
+			write, admitted := errors.AsType[*expect.WriteError](err)
+			if admitted != (tt.written > 0) || admitted && write.Written != n {
+				t.Errorf("unexpected write error %v", write)
+			}
+			if _, err := s.Send(t.Context(), "next"); !errors.Is(err, expect.ErrClosed) {
+				t.Fatalf("session still usable after failed recording: %v", err)
+			}
+		})
+	}
+}
+
 func TestSession_CloseInterruptsPacing(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -245,6 +340,95 @@ func TestSession_CloseInterruptsPacing(t *testing.T) {
 		we, ok := errors.AsType[*expect.WriteError](err)
 		if !ok || we.Written != 1 || !errors.Is(err, expect.ErrClosed) || time.Since(start) != 0 {
 			t.Fatalf("after %v: %v", time.Since(start), err)
+		}
+	})
+}
+
+// closeOnlyConn forces cancellation to close the transport. The read
+// pump observes the close while the writer is still being interrupted.
+type closeOnlyConn struct{ io.ReadWriteCloser }
+
+func (c closeOnlyConn) Close() error {
+	err := c.ReadWriteCloser.Close()
+	time.Sleep(time.Millisecond)
+	return err
+}
+
+func TestSession_CanceledWriteEndCause(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		local, remote := net.Pipe()
+		defer remote.Close()
+		s, err := expect.NewSession(closeOnlyConn{local}, expect.WithoutRecording())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { _, err := s.Send(ctx, "ab"); result <- err }()
+		if _, err := io.ReadFull(remote, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		err = <-result
+		write, ok := errors.AsType[*expect.WriteError](err)
+		if !ok || write.Written != 1 || !errors.Is(err, context.Canceled) || !errors.Is(s.Err(), write) {
+			t.Fatalf("send = %v, session end = %v", err, s.Err())
+		}
+	})
+}
+
+// rejectedInterrupt accepts the initial deadline but rejects an attempt
+// to bring it forward to interrupt a blocked write.
+type rejectedInterrupt struct {
+	net.Conn
+	err error
+}
+
+func (c rejectedInterrupt) SetWriteDeadline(d time.Time) error {
+	if !d.IsZero() && d.Before(time.Now()) {
+		return c.err
+	}
+	return c.Conn.SetWriteDeadline(d)
+}
+
+func TestSession_FailedDeadlineInterrupt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		local, remote := net.Pipe()
+		defer remote.Close()
+		c := rejectedInterrupt{Conn: local, err: errors.New("cannot interrupt using a deadline")}
+		s, err := expect.NewSession(c, expect.WithoutRecording(), expect.WithWriteTimeout(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := s.Send(ctx, "ab")
+			result <- err
+		}()
+		// The first byte has reached the peer, the second is still blocked.
+		if _, err := io.ReadFull(remote, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			we, ok := errors.AsType[*expect.WriteError](err)
+			if !ok || we.Written != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, c.err) {
+				t.Fatalf("interrupted send: %v", err)
+			}
+		default:
+			t.Fatal("write stayed blocked after cancellation")
+		}
+		if _, err := s.Send(t.Context(), "next"); !errors.Is(err, expect.ErrClosed) {
+			t.Fatalf("session still usable after failed write: %v", err)
 		}
 	})
 }
@@ -318,6 +502,43 @@ func TestSession_SendJoinsInterrupt(t *testing.T) {
 				t.Fatal(err)
 			} else if _, err := s.Send(t.Context(), "b"); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSession_PacerAbortsPartialWrite(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []expect.CallbackFailure{expect.CallbackPanicked, expect.CallbackExited} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			s, p := pipe(t)
+			done := make(chan any, 1)
+			go func() {
+				defer func() { done <- recover() }()
+				_, _ = s.SendPaced(t.Context(), "abc", func(off int) time.Duration {
+					if off == 0 {
+						return 0
+					}
+					if kind == expect.CallbackExited {
+						runtime.Goexit()
+					}
+					panic("pacer failed")
+				})
+			}()
+			p.hear("a")
+			if v := <-done; (kind == expect.CallbackPanicked) != (v == "pacer failed") {
+				t.Fatalf("recovered %v", v)
+			}
+			write, ok := errors.AsType[*expect.WriteError](s.Err())
+			if !ok || write.Written != 1 || s.Stats().Sent != 1 {
+				t.Fatalf("session error=%v sent=%d", s.Err(), s.Stats().Sent)
+			}
+			if cause, ok := errors.AsType[*expect.CallbackError](write); !ok || cause.Kind != kind {
+				t.Fatalf("cause %v", cause)
+			}
+			if _, err := s.Send(t.Context(), "again"); !errors.Is(err, expect.ErrClosed) {
+				t.Fatalf("send after failure: %v", err)
 			}
 		})
 	}

@@ -20,8 +20,8 @@ var (
 	// ErrBufferLimit reports unmatched input beyond the buffer limit. The
 	// input is preserved for the next receiver.
 	ErrBufferLimit = errors.New("expect: buffer limit reached")
-	// ErrOutputLimit reports collected output beyond WithOutputLimit. The
-	// collected part is in Result.Output.
+	// ErrOutputLimit reports that a match would exceed WithOutputLimit.
+	// The collected prefix is in Result.Output.
 	ErrOutputLimit = errors.New("expect: output limit reached")
 	// ErrUnencodable reports text the session charset (WithCharset)
 	// cannot represent; nothing was sent.
@@ -65,6 +65,9 @@ func (e *WriteError) Error() string {
 // Unwrap returns the cause.
 func (e *WriteError) Unwrap() error { return e.Cause }
 
+// GoString omits the underlying cause, as Error does.
+func (e *WriteError) GoString() string { return e.Error() }
+
 // CaseLimitError reports a case matched more often than its Limit allows.
 type CaseLimitError struct {
 	Session   string
@@ -93,8 +96,8 @@ const (
 	CallbackExited CallbackFailure = "goexit"
 )
 
-// CallbackError reports a callback of an asynchronous operation
-// (Background, Relay, Interact input) that did not return normally.
+// CallbackError reports abnormal termination of an asynchronous callback
+// or the pacer that interrupted a partially written SendPaced.
 type CallbackError struct{ Kind CallbackFailure }
 
 // Error names the failure kind.
@@ -112,6 +115,9 @@ func (e *ConfigError) Error() string { return "expect: invalid " + e.Option + ":
 
 // Unwrap returns the cause, if any.
 func (e *ConfigError) Unwrap() error { return e.Cause }
+
+// GoString omits the underlying cause, as Error does.
+func (e *ConfigError) GoString() string { return e.Error() }
 
 // CompileError reports a regular expression that does not compile. It
 // keeps the syntax category, never the expression.
@@ -142,4 +148,25 @@ func (e *RouteError) Error() string {
 // Unwrap returns the cause.
 func (e *RouteError) Unwrap() error { return e.Cause }
 
+// GoString omits the underlying cause, as Error does.
+func (e *RouteError) GoString() string { return e.Error() }
+
 func configError(option, reason string) error { return &ConfigError{Option: option, Reason: reason} }
+
+// streamError keeps application-supplied I/O details available through
+// errors.Is and errors.As, but out of logs and formatted errors.
+type streamError struct {
+	op    string
+	cause error
+}
+
+func streamFailure(op string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return &streamError{op: op, cause: cause}
+}
+
+func (e *streamError) Error() string    { return "expect: " + e.op + " failed" }
+func (e *streamError) GoString() string { return e.Error() }
+func (e *streamError) Unwrap() error    { return e.cause }

@@ -18,8 +18,10 @@ cross:
 	GOOS=freebsd GOARCH=amd64 $(GO) vet ./...
 
 fuzz:
+	$(GO) test -run '^$$' -fuzz '^FuzzEchoChunks$$' -fuzztime=$(FUZZ_EXECUTIONS) -parallel=2 ./internal/scan
 	$(GO) test -run '^$$' -fuzz '^FuzzFindChunks$$' -fuzztime=$(FUZZ_EXECUTIONS) -parallel=2 ./internal/scan
 	$(GO) test -run '^$$' -fuzz '^FuzzFilterChunks$$' -fuzztime=$(FUZZ_EXECUTIONS) -parallel=2 ./internal/redact
+	$(GO) test -run '^$$' -fuzz '^FuzzDuplex$$' -fuzztime=$(FUZZ_EXECUTIONS) -parallel=2 ./internal/redact
 	$(GO) test -run '^$$' -fuzz '^FuzzFilterChunks$$' -fuzztime=$(FUZZ_EXECUTIONS) -parallel=2 ./internal/vt
 	$(GO) test -run '^$$' -fuzz '^FuzzSessionChunks$$' -fuzztime=$(FUZZ_EXECUTIONS) -parallel=2 .
 	$(GO) test -run '^$$' -fuzz '^FuzzCharsetChunks$$' -fuzztime=$(FUZZ_EXECUTIONS) -parallel=2 .

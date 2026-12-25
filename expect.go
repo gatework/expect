@@ -3,7 +3,6 @@ package expect
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"time"
 )
 
@@ -21,6 +20,17 @@ import (
 // ErrBufferLimit, ErrClosed, ErrBusy, a CaseLimitError, the context's
 // error, the read error (io.EOF at a clean end), or a handler's error.
 func (s *Session) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (Result, error) {
+	return s.receiveCases(ctx, OpExpect, cases, opts)
+}
+
+// Poll matches the pending input and the input already queued when
+// scanning starts. Handlers may Continue over this snapshot. Without
+// a match it returns ErrTimeout, or the Timeout or Default case.
+func (s *Session) Poll(ctx context.Context, cases []Case, opts ...MatchOption) (Result, error) {
+	return s.receiveCases(ctx, OpPoll, cases, opts)
+}
+
+func (s *Session) receiveCases(ctx context.Context, op Operation, cases []Case, opts []MatchOption) (Result, error) {
 	o, err := s.prepare(cases, opts)
 	if err != nil {
 		return failed(s.id, nil), err
@@ -32,14 +42,14 @@ func (s *Session) Expect(ctx context.Context, cases []Case, opts ...MatchOption)
 	defer l.release()
 	ctx, cancel := s.scoped(ctx)
 	defer cancel()
-	return s.wait(ctx, l, cases, o)
+	return l.wait(ctx, op, cases, o)
 }
 
 // Exchange sends line followed by the line ending, then waits like
 // Expect. It takes the input before sending, so a busy session fails with
 // ErrBusy without sending anything; the relative timer starts after the
-// send. Input that arrived before the call stays pending and is matched
-// first, as with Expect.
+// send. Unless WithEcho or WithEchoWait is used with a nonempty line,
+// input that arrived before the call stays pending and is matched first.
 //
 // It always collects Result.Output (see WithOutput): the answered
 // confirmations, pagers and the returning case, in order. On failure the
@@ -56,91 +66,49 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	defer l.release()
 	ctx, cancel := s.scoped(ctx)
 	defer cancel()
-	stale := 0
+	// A queued writer can still generate replies. Discard only after
+	// acquiring the writer and completing all fallible preparation.
+	var stale int
+	var echo Pattern
+	var beforeWrite func()
 	if o.echo && line != "" {
-		stale = l.discard()
+		echo, err = echoPattern(line)
+		if err != nil {
+			return failed(s.id, s.rx), err
+		}
+		beforeWrite = func() { stale = l.discard() }
 	}
-	written, sendErr := s.SendLine(ctx, line)
+	written, sendErr := s.sendLine(ctx, line, beforeWrite)
 	defer func() {
 		result.Written, result.Sent = written, sendErr == nil
 	}()
 	if sendErr != nil {
 		return failed(s.id, s.rx), sendErr
 	}
-	if o.echo && line != "" {
-		start := time.Now()
-		n, err := s.awaitEcho(ctx, l, line, o)
-		stale += n
-		s.emit(ctx, Event{Op: OpEcho, Bytes: stale, Duration: time.Since(start), Err: classify(err)})
-		switch {
-		case errors.Is(err, errEchoMissed):
-			s.log.LogAttrs(ctx, slog.LevelInfo, "expect: no echo, matching without it",
-				slog.Duration("waited", time.Since(start).Round(time.Millisecond)), slog.Int("pending", len(s.rx)))
-		case err != nil:
+	if !echo.IsZero() {
+		if err := l.syncEcho(ctx, echo, stale, o); err != nil {
 			return failed(s.id, s.rx), err
 		}
 	}
 	o.output = true
-	return s.wait(ctx, l, cases, o)
+	return l.wait(ctx, OpExpect, cases, o)
 }
 
-// wait runs one foreground wait on a held lease.
-func (s *Session) wait(ctx context.Context, l *lease, cases []Case, o matchOptions) (Result, error) {
+// wait runs one foreground wait on a held lease. A Poll takes a single
+// snapshot, without arming either timer.
+func (l *lease) wait(ctx context.Context, op Operation, cases []Case, o matchOptions) (Result, error) {
 	start := time.Now()
+	if op == OpPoll {
+		o.timeout, o.idle = 0, 0
+	}
 	m := newMember(l, cases, o)
 	w := newWaiter(o, l.wake, m)
+	w.noWait = op == OpPoll
 	_, r, err := w.wait(ctx)
-	if err != nil {
-		m.waitFailed(ctx, OpExpect, o, err)
+	if err != nil && !(w.noWait && errors.Is(err, ErrTimeout)) {
+		m.waitFailed(ctx, op, o, err)
 	}
-	s.emit(ctx, Event{Op: OpExpect, Case: r.Name, Scope: r.Scope, CaseIndex: r.CaseIndex, Duration: time.Since(start), Err: classify(err)})
-	return r, err
-}
-
-// Poll matches the input that has already arrived without waiting for
-// more. Handlers may Continue; Poll then evaluates the remaining input
-// once more. Without a match it returns ErrTimeout, or the Timeout or
-// Default case.
-func (s *Session) Poll(ctx context.Context, cases []Case, opts ...MatchOption) (Result, error) {
-	o, err := s.prepare(cases, opts)
-	if err != nil {
-		return failed(s.id, nil), err
-	}
-	l, err := s.acquire(ctx, nil)
-	if err != nil {
-		return failed(s.id, nil), err
-	}
-	defer l.release()
-	ctx, cancel := s.scoped(ctx)
-	defer cancel()
-	o.timeout, o.idle = 0, 0
-	start := time.Now()
-	r, err := s.poll(ctx, l, cases, o)
-	if err != nil && !errors.Is(err, ErrTimeout) {
-		// A Poll without a match is routine; other failures are not.
-		newMember(l, cases, o).waitFailed(ctx, OpPoll, o, err)
-	}
-	s.emit(ctx, Event{Op: OpPoll, Case: r.Name, Scope: r.Scope, CaseIndex: r.CaseIndex, Duration: time.Since(start), Err: classify(err)})
-	return r, err
-}
-
-func (s *Session) poll(ctx context.Context, l *lease, cases []Case, o matchOptions) (Result, error) {
-	m := newMember(l, cases, o)
-	w := newWaiter(o, l.wake, m)
-	w.noWait = true
-	defer w.timer.stop()
-	for {
-		out := w.step(ctx)
-		switch {
-		case out.fired || out.ending:
-			if out.err != nil || out.act == Return {
-				return m.finish(out.r), out.err
-			}
-		default:
-			out = w.timeout(ctx)
-			return m.finish(out.r), out.err
-		}
-	}
+	return r, l.s.completeWait(ctx, op, r, start, err)
 }
 
 // prepare validates cases and options before any receive.

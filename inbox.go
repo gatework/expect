@@ -11,21 +11,51 @@ const readAhead = 256 << 10
 type inbox struct {
 	mu     sync.Mutex // guards the fields below
 	chunks [][]byte
+	spare  [][]byte // complete read buffers available to this session only
 	size   int
-	err    error         // terminal read error, sticky
+	err    error         // terminal read error until taken
 	wake   chan struct{} // receiver signal (cap 1), nil without receiver
 	room   chan struct{} // pump signal (cap 1)
 }
 
 func newInbox() *inbox { return &inbox{room: make(chan struct{}, 1)} }
 
-// put queues p, waiting for room until done closes. It reports whether p
-// was queued.
+// buffer gives the pump exclusive use of a read buffer.
+func (b *inbox) buffer() []byte {
+	b.mu.Lock()
+	if i := len(b.spare) - 1; i >= 0 {
+		p := b.spare[i]
+		b.spare[i] = nil
+		b.spare = b.spare[:i]
+		b.mu.Unlock()
+		return p
+	}
+	b.mu.Unlock()
+	return make([]byte, readSize)
+}
+
+// recycle returns only complete buffers after the receiver has copied
+// their bytes. A partial buffer may still have a live tail in the pump.
+func (b *inbox) recycle(chunks [][]byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range chunks {
+		if len(b.spare) == readAhead/readSize {
+			return
+		}
+		if len(p) == readSize && cap(p) == readSize {
+			b.spare = append(b.spare, p)
+		}
+	}
+}
+
+// put queues a nonempty slice, waiting for room until done closes. The
+// pump can continue reading into the unused tail, never into p itself.
 func (b *inbox) put(p []byte, done <-chan struct{}) bool {
 	for {
 		b.mu.Lock()
 		if b.size < readAhead {
-			b.chunks = append(b.chunks, p)
+			b.appendChunk(p)
 			b.size += len(p)
 			b.signal()
 			b.mu.Unlock()
@@ -40,28 +70,44 @@ func (b *inbox) put(p []byte, done <-chan struct{}) bool {
 	}
 }
 
-// fail records the terminal read error.
-func (b *inbox) fail(err error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.err = err
-	b.signal()
+// appendChunk coalesces adjacent reads from the same backing array. A
+// byte-at-a-time peer then costs one slice header per buffer, not per byte.
+// The caller holds mu.
+func (b *inbox) appendChunk(p []byte) {
+	if i := len(b.chunks) - 1; i >= 0 {
+		last := b.chunks[i]
+		tail := last[len(last):cap(last)]
+		if len(tail) >= len(p) && &tail[0] == &p[0] {
+			b.chunks[i] = last[:len(last)+len(p)]
+			return
+		}
+	}
+	b.chunks = append(b.chunks, p)
 }
 
-// take removes every queued chunk and returns them with the terminal
-// error, which stays recorded.
-func (b *inbox) take() ([][]byte, error) {
+// ready checks the queue itself. A wake signal can outlive the input it
+// announced if a receiver pulled the input before reading the signal.
+func (b *inbox) ready() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	chunks := b.chunks
-	b.chunks, b.size = nil, 0
+	return len(b.chunks) > 0 || b.err != nil
+}
+
+// take transfers both data and the terminal error to the receiver.
+// Session.rxErr retains the error for later receivers. Leaving it queued
+// would make every idle deadline look like a fresh wakeup.
+func (b *inbox) take() ([][]byte, int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	chunks, size, err := b.chunks, b.size, b.err
+	b.chunks, b.size, b.err = nil, 0, nil
 	if len(chunks) > 0 {
 		select {
 		case b.room <- struct{}{}:
 		default:
 		}
 	}
-	return chunks, b.err
+	return chunks, size, err
 }
 
 // attach directs wake-ups to w (nil detaches) and wakes w at once when
@@ -70,6 +116,9 @@ func (b *inbox) attach(w chan struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.wake = w
+	if w == nil {
+		b.spare = nil // idle sessions do not hold a receiver's scratch space
+	}
 	if len(b.chunks) > 0 || b.err != nil {
 		b.signal()
 	}

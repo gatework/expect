@@ -7,9 +7,12 @@
 //
 //	<Dir>/<YYYY-MM-DD>/<label>_<HHMMSS>_<session>.<format>
 //
-// Config.OpenSink sends the same encoded streams to an application-owned
-// destination. Session recording goes through the normal redaction and size
-// controls. An external destination owns retention and supplies no file paths.
+// Config.OpenSink and Config.OpenSinkContext send the encoded streams to
+// an application-owned destination. Session recording applies the same
+// redaction and size controls. An external destination owns retention
+// and supplies no file paths. Config.SinkTimeout bounds each context-aware
+// open, write and close. Recording applies backpressure while waiting for
+// destination writes.
 //
 // Formats:
 //

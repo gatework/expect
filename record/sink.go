@@ -25,6 +25,9 @@ type textSink struct {
 func (s *textSink) write(d Direction, p []byte, at time.Time) error {
 	b := s.buf[:0]
 	if s.open && d != s.dir {
+		if s.cr {
+			b = append(b, '\r')
+		}
 		b = append(b, '\n')
 		s.open, s.cr = false, false
 	}
@@ -63,6 +66,16 @@ func (s *textSink) write(d Direction, p []byte, at time.Time) error {
 		return nil
 	}
 	_, err := s.w.Write(b)
+	return err
+}
+
+// finish preserves a lone CR when there is no next read to disambiguate it.
+func (s *textSink) finish() error {
+	if !s.cr {
+		return nil
+	}
+	s.cr = false
+	_, err := s.w.Write([]byte{'\r'})
 	return err
 }
 
@@ -131,6 +144,9 @@ func (c *castSink) write(d Direction, p []byte, at time.Time) error {
 }
 
 func (c *castSink) event(at time.Time, code string, data []byte) error {
+	if c.stopped {
+		return nil
+	}
 	line := c.line[:0]
 	line = append(line, '[')
 	line = strconv.AppendFloat(line, at.Sub(c.start).Seconds(), 'f', 6, 64)

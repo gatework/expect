@@ -35,9 +35,15 @@ type Process struct {
 // or later). Canceling ctx terminates the job; it does not close the
 // Session.
 func Start(ctx context.Context, program string, args []string, opts ...Option) (*Process, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	o, err := applyOptions(opts)
 	if err != nil {
 		return nil, err
+	}
+	if o.rows > 0x7fff || o.cols > 0x7fff {
+		return nil, &expect.ConfigError{Option: "size", Reason: "out of range"}
 	}
 	c, err := newConPTY(o.rows, o.cols)
 	if err != nil {
@@ -51,7 +57,7 @@ func Start(ctx context.Context, program string, args []string, opts ...Option) (
 	_ = windows.CloseHandle(c.outWrite)
 	stream := &console{r: os.NewFile(uintptr(c.outRead), "conout"), w: os.NewFile(uintptr(c.inWrite), "conin"), p: p}
 	if p.s, err = expect.NewSession(stream, o.sessionOptions()...); err != nil {
-		return nil, errors.Join(err, stream.Close(), p.terminate())
+		return nil, errors.Join(err, p.terminate(), stream.Close(), p.closeHandles())
 	}
 	p.stop = context.AfterFunc(ctx, func() { _ = p.terminate() })
 	return p, nil
@@ -95,14 +101,17 @@ func (p *Process) Close() error {
 	err := p.s.Close()
 	_ = p.terminate()
 	_, _ = p.Wait()
+	return errors.Join(err, p.closeHandles())
+}
+
+func (p *Process) closeHandles() error {
 	p.closeMu.Lock()
 	defer p.closeMu.Unlock()
-	if !p.closed {
-		p.closed = true
-		_ = windows.CloseHandle(p.job)
-		_ = windows.CloseHandle(p.proc)
+	if p.closed {
+		return nil
 	}
-	return err
+	p.closed = true
+	return errors.Join(windows.CloseHandle(p.job), windows.CloseHandle(p.proc))
 }
 
 // String identifies the process.
@@ -148,8 +157,7 @@ func (p *Process) create(program string, args []string, o options) error {
 		return err
 	}
 	if _, err := windows.ResumeThread(pi.Thread); err != nil {
-		_ = p.terminate()
-		return fmt.Errorf("spawn: resume: %w", err)
+		return errors.Join(fmt.Errorf("spawn: resume: %w", err), p.terminate(), p.closeHandles())
 	}
 	return nil
 }
