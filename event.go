@@ -144,7 +144,7 @@ func classify(err error) ErrorClass {
 		return ClassEOF
 	case errors.Is(err, ErrBufferLimit), errors.Is(err, ErrOutputLimit):
 		return ClassBufferLimit
-	case errors.Is(err, ErrBusy):
+	case errors.Is(err, ErrBusy), errors.Is(err, ErrPendingInput):
 		return ClassBusy
 	case errors.Is(err, ErrInvalidPattern), errors.Is(err, ErrEmptyMatch):
 		return ClassPattern

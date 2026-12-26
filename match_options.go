@@ -38,6 +38,7 @@ type matchOptions struct {
 	outLimit   int
 	echo       bool
 	echoWait   time.Duration
+	emptyInput bool
 }
 
 // WithTimeout sets the relative timer of the wait, which includes handler

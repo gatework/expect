@@ -400,3 +400,146 @@ func TestExchange_EchoWithLiteralSeparator(t *testing.T) {
 		t.Fatalf("output %q, err=%v", r.Output, err)
 	}
 }
+
+func TestExchange_PendingInputAtAdmission(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		first := make(chan error, 1)
+		go func() { _, err := s.SendLine(t.Context(), "first"); first <- err }()
+		synctest.Wait()
+		done := make(chan struct{})
+		var result expect.Result
+		var err error
+		go func() {
+			defer close(done)
+			result, err = s.Exchange(t.Context(), "second", nil, expect.WithEcho(), expect.WithEmptyInput())
+		}()
+		synctest.Wait()
+		p.say("changed#")
+		synctest.Wait()
+		p.hear("first\n")
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if !errors.Is(err, expect.ErrPendingInput) || result.Sent || result.Written != 0 || result.Before != "changed#" {
+			t.Fatal(result, err)
+		}
+		if _, err = s.Poll(t.Context(), []expect.Case{lit("pending", "changed#")}); err != nil {
+			t.Fatal(err)
+		}
+		go func() { p.hear("read\n"); p.say("reply#") }()
+		r, err := s.Exchange(t.Context(), "read", []expect.Case{lit("ready", "#")}, expect.WithEmptyInput())
+		if err != nil || r.Before != "reply" || !r.Sent {
+			t.Fatal(r, err)
+		}
+	})
+}
+
+// The matching receiver still owns the input while a handler is answering.
+// A peer can retract a question while a callback waits or before a writer
+// reaches the transport.
+func TestEmptyInputProtectsHandlerReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		line, queued bool
+	}{
+		{name: "line waiting", line: true, queued: true},
+		{name: "raw waiting", queued: true},
+		{name: "line buffered", line: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				go func() {
+					if tc.queued {
+						p.say("ask?")
+					} else {
+						p.say("ask?prompt#")
+					}
+				}()
+				q := lit("ask", "ask?")
+				q.Handler = func(ctx context.Context, sender *expect.Session, _ expect.Result) (expect.Action, error) {
+					if tc.queued {
+						p.say("prompt#")
+						synctest.Wait()
+					}
+					ctx, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					send := sender.Send
+					if tc.line {
+						send = sender.SendLine
+					}
+					_, err := send(ctx, "answer")
+					return expect.Return, err
+				}
+				_, err := s.Expect(t.Context(), []expect.Case{q}, expect.WithEmptyInput())
+				if !errors.Is(err, expect.ErrPendingInput) || s.Err() != nil {
+					t.Fatalf("reply error %v, session error %v", err, s.Err())
+				}
+				if _, err := s.Poll(t.Context(), []expect.Case{lit("pending", "prompt#")}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+// The initial line has reached the device even when a late prompt
+// blocks the handler's answer while it waits for a concurrent writer.
+func TestExchange_ReplyAdmissionPreservesReceipt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		q := lit("confirm", "ask?")
+		q.Handler = func(ctx context.Context, sender *expect.Session, _ expect.Result) (expect.Action, error) {
+			other := make(chan error, 1)
+			go func() { _, err := sender.SendLine(ctx, "first"); other <- err }()
+			synctest.Wait()
+			go func() {
+				synctest.Wait()
+				p.say("ready#")
+				synctest.Wait()
+				p.hear("first\n")
+			}()
+			_, err := sender.SendLine(ctx, "answer")
+			if err := <-other; err != nil {
+				t.Error(err)
+			}
+			return expect.Return, err
+		}
+		go func() { p.hear("query\n"); p.say("ask?") }()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		r, err := s.Exchange(ctx, "query", []expect.Case{q}, expect.WithEmptyInput())
+		if !errors.Is(err, expect.ErrPendingInput) || !r.Sent || r.Written != len("query\n") || r.Output != "ask?" {
+			t.Fatalf("receipt=%v err=%v", r, err)
+		}
+		if _, err := s.Poll(t.Context(), []expect.Case{lit("pending", "ready#")}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestEmptyInputExpiresAfterHandler(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		reply := make(chan context.Context, 1)
+		q := lit("confirm", "ask?")
+		q.Handler = func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
+			reply <- ctx
+			return expect.Return, nil
+		}
+		go func() { p.say("ask?") }()
+		if _, err := s.Expect(t.Context(), []expect.Case{q}, expect.WithEmptyInput()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(<-reply), time.Second)
+		defer cancel()
+		if n, err := s.SendLine(ctx, "expired"); n != 0 || !errors.Is(err, expect.ErrPendingInput) || s.Err() != nil {
+			t.Fatalf("expired answer: n=%d err=%v", n, err)
+		}
+	})
+}
