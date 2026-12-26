@@ -29,6 +29,19 @@ func readChunk(r io.Reader, buf []byte) (int, error) {
 // or when the session closes.
 func (s *Session) readLoop() {
 	defer close(s.pumpDone)
+	returned := false
+	defer func() {
+		if !returned {
+			err := transportFault(recover())
+			s.startClose(err)
+			s.endInput(err)
+		}
+	}()
+	s.pumpInput()
+	returned = true
+}
+
+func (s *Session) pumpInput() {
 	var buf []byte
 	for {
 		if len(buf) == 0 {

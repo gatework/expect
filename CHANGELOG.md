@@ -4,6 +4,12 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-26
+
+- Handle panics and `runtime.Goexit` in transport reads, writes, write deadline changes and close calls. Report `CallbackError` without exposing the panic value. Repeated closes return the same result.
+- Retire the session after a failed write and count only bytes confirmed by the transport. If a write calls `runtime.Goexit`, the calling goroutine still exits. Inspect `Session.Err()` and `Session.Stats()` from another goroutine.
+- Omit byte totals from the closing log of sessions that used redaction.
+
 ## [0.10.1] - 2026-12-26
 
 - Recheck pending input at the write boundary, including paced sends and expired handler contexts.
