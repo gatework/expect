@@ -250,20 +250,48 @@ func (s *Session) waitPace(ctx context.Context, d time.Duration) error {
 // writeAll writes p to the transport, bounded by ctx and the write
 // timeout. A transport with write deadlines is interrupted through them;
 // any other transport is closed to interrupt it.
-func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite func() error) (int, error) {
+func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite func() error) (n int, err error) {
+	// A transport can unwind from Write or from either deadline call. Only
+	// completed writes are evidence, including one followed by a failed reset.
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		cause := transportFault(recover())
+		err = &WriteError{Written: prior + n, Cause: cause}
+		if cause.Kind == CallbackExited {
+			// Goexit cannot return to sendLocked to account for the prefix.
+			_ = s.finishSend(ctx, time.Now(), prior+n, err)
+		}
+	}()
 	deadline := s.writeDeadline(ctx)
 	dl, _ := s.t.(writeDeadliner)
 	if dl != nil {
-		if err := dl.SetWriteDeadline(deadline); err != nil {
-			if !unsupportedDeadline(err) {
-				if prior > 0 {
-					return 0, &WriteError{Written: prior, Cause: err}
-				}
-				return 0, streamFailure("set write deadline", err)
+		if err = dl.SetWriteDeadline(deadline); unsupportedDeadline(err) {
+			dl, err = nil, nil
+		} else if err != nil {
+			if prior > 0 {
+				err = &WriteError{Written: prior, Cause: err}
+			} else {
+				err = streamFailure("set write deadline", err)
 			}
-			dl = nil
 		}
 	}
+	if err == nil {
+		n, err = s.writePrepared(ctx, p, prior, beforeWrite, dl, deadline)
+		if dl != nil && err == nil {
+			// A peer that closed after a successful write is harmless.
+			if reset := dl.SetWriteDeadline(time.Time{}); reset != nil && !isClosed(reset) {
+				err = &WriteError{Written: prior + n, Cause: reset}
+			}
+		}
+	}
+	returned = true
+	return n, err
+}
+
+func (s *Session) writePrepared(ctx context.Context, p []byte, prior int, beforeWrite func() error, dl writeDeadliner, deadline time.Time) (int, error) {
 	if dl == nil && !deadline.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, deadline)
@@ -289,30 +317,7 @@ func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite
 		}
 		return 0, err
 	}
-	return s.writeTransport(ctx, p, prior, dl)
-}
-
-// writeTransport admits one write. Join any interruption callback before
-// releasing the writer so a deadline cannot spill over to the next send.
-func (s *Session) writeTransport(ctx context.Context, p []byte, prior int, dl writeDeadliner) (int, error) {
-	var stop func() bool
-	var interrupted chan error
-	if ctx.Done() != nil {
-		interrupted = make(chan error, 1)
-		stop = context.AfterFunc(ctx, func() { interrupted <- s.interruptWrite(dl) })
-	}
-	n, err := s.t.Write(p)
-	if n < 0 || n > len(p) {
-		// Only earlier chunks have a trustworthy count.
-		n, err = 0, errors.Join(errors.New("expect: invalid write count"), err)
-	}
-	if stop != nil && !stop() {
-		if interruptErr := <-interrupted; interruptErr != nil {
-			err = errors.Join(err, interruptErr)
-		} else if dl == nil && err == nil {
-			err = ctx.Err()
-		}
-	}
+	n, err := s.writeTransport(ctx, p, dl)
 	if err == nil && n < len(p) {
 		err = io.ErrShortWrite
 	}
@@ -322,29 +327,55 @@ func (s *Session) writeTransport(ctx context.Context, p []byte, prior int, dl wr
 		}
 		return n, &WriteError{Written: prior + n, Cause: s.closedErr(err)}
 	}
-	if dl != nil {
-		// Clearing the deadline of a transport the peer already closed is
-		// harmless: the write itself completed.
-		if err := dl.SetWriteDeadline(time.Time{}); err != nil && !isClosed(err) {
-			return n, &WriteError{Written: prior + n, Cause: err}
-		}
-	}
 	return n, nil
+}
+
+// Join a cancellation callback even if Write panics or calls Goexit. A
+// stale interrupt must never affect a subsequent write or strand the pump.
+func (s *Session) writeTransport(ctx context.Context, p []byte, dl writeDeadliner) (n int, err error) {
+	if ctx.Done() != nil {
+		interrupted := make(chan error, 1)
+		stop := context.AfterFunc(ctx, func() {
+			s.interruptWrite(dl, interrupted)
+		})
+		defer func() {
+			if !stop() {
+				if interruptErr := <-interrupted; interruptErr != nil {
+					err = errors.Join(err, interruptErr)
+				} else if dl == nil && err == nil {
+					err = ctx.Err()
+				}
+			}
+		}()
+	}
+	n, err = s.t.Write(p)
+	if n < 0 || n > len(p) {
+		// Only earlier chunks have a trustworthy count.
+		n, err = 0, errors.Join(errors.New("expect: invalid write count"), err)
+	}
+	return n, err
 }
 
 // interruptWrite falls back to Close if the transport rejects a new
 // deadline. A previous successful SetWriteDeadline does not guarantee
 // that the blocked write can still be interrupted through it.
-func (s *Session) interruptWrite(dl writeDeadliner) error {
+func (s *Session) interruptWrite(dl writeDeadliner, result chan<- error) {
 	var err error
+	returned := false
+	defer func() {
+		if !returned {
+			err = transportFault(recover())
+		}
+		if err != nil || dl == nil {
+			s.interrupting.Store(true)
+			err = errors.Join(err, s.closeTransport())
+		}
+		result <- err
+	}()
 	if dl != nil {
 		err = dl.SetWriteDeadline(time.Unix(1, 0))
-		if err == nil {
-			return nil
-		}
 	}
-	s.interrupting.Store(true)
-	return errors.Join(err, s.closeTransport())
+	returned = true
 }
 
 func (s *Session) writeContextErr(ctx context.Context) error {

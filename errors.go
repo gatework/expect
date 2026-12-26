@@ -101,11 +101,19 @@ const (
 )
 
 // CallbackError reports abnormal termination of an asynchronous callback
-// or the pacer that interrupted a partially written SendPaced.
+// or transport, or the pacer that interrupted a partially written SendPaced.
 type CallbackError struct{ Kind CallbackFailure }
 
 // Error names the failure kind.
 func (e *CallbackError) Error() string { return "expect: callback failed (" + string(e.Kind) + ")" }
+
+// A transport callback unwound without returning. Never retain the panic value.
+func transportFault(value any) *CallbackError {
+	if value != nil {
+		return &CallbackError{Kind: CallbackPanicked}
+	}
+	return &CallbackError{Kind: CallbackExited}
+}
 
 // ConfigError reports a rejected option. It never holds the option value.
 type ConfigError struct {

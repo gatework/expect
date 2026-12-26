@@ -7,12 +7,13 @@
 - `NewSession` 校验全部选项（含 nil、typed nil 传输）后才接管传输；失败不接管（`TestNewSession_Validates`）。
 - 选项在创建时复制传入的切片。调用方随后复用切片不会改变规则、观察者、交互用例、子进程环境或脱敏设置（`TestSession_RuleSnapshots`、`TestWithObserver_Snapshot`、`TestInteract_MatchOptions`、`TestStart_OptionSnapshots`、`TestTap_FirstRead`）。
 - 读泵是传输的唯一读者。接收方互斥，冲突返回 `ErrBusy`（`TestSession_Busy`、`TestBackground_PauseResume`）。
+- 自定义传输的 Read、Write、设置或清除写截止时间以及 Close 发生 panic 或 Goexit 时，用 `CallbackError` 表示异常种类，丢弃异常原文。读泵退役会话并通知等待方。写入异常退役会话并保留已确认的字节，未返回的分块不计入。Goexit 仍结束执行 Write 的调用方，此时通过 `Session.Err()` 与 `Stats()` 核对。关闭结果可重复读取。传输仍须遵守 Close 唤醒阻塞读写的约定（`TestTransportFaults`、`TestTransportDeadlineFaults`）。
 - 传输与操作员输入允许短暂空读。连续 100 次返回 `(0, nil)` 时报 `io.ErrNoProgress`。非法读取长度作为读失败处理，原错误可追溯（`TestSession_ReadProgress`、`TestInteract_StalledInput`）。
 - 预读队列达到 256 KiB 时暂停入队，接收方取走后继续。逐字节读取可合并，部分块不会提前复用。跨块的奇偶位、空字节与终端控制序列处理保持一致（`TestInbox_Backpressure`、`TestInbox_ReadBuffers`、`TestSession_ReadBufferBoundaries`）。
 - `Close` 幂等，返回同一错误，打断等待和写入，汇合读泵并刷新脱敏尾部。关闭不等待用例处理器（`TestSession_CloseInterruptsExpect`、`TestTap_Failure`）。
 - 测试无 goroutine 泄漏（各包 `TestMain` 中的 goleak）。
 - 单个观察者 panic 不影响同一事件的后续观察者。观察者调用 `runtime.Goexit` 仍会结束当前 goroutine，后台等待会通知完成，保活会交还接收租约（`TestObserverPanicIsolated`、`TestObserverExitReleasesWorkers`）。
-- 从安装脱敏规则或凭据起，调试日志省略单次发送长度。进程内观察者和 `Stats` 仍接收准确计数（`TestRedactionHidesLoggedSendSizeOnly`）。
+- 从安装脱敏规则或凭据起，调试日志省略单次发送长度，关闭汇总也省略收发总字节数。进程内观察者和 `Stats` 仍接收准确计数（`TestRedactionHidesLoggedSendSizeOnly`）。
 - `Done`/`Err` 报告输入结束、`Close` 或会话作废中最先发生的原因。仅输入结束时，待处理输入仍可匹配（`TestSession_DoneOnPeerClose`、`TestSession_ErrAfterCloseAndRetire`）。`Stats` 报告计数与空闲时长（`TestSession_Stats`）。
 - 保活只在空闲且无接收方时发送。直到写入准入前已入队的通知均保留，即使它们超过缓冲上限。其后静默窗口内的新输入视为保活应答。期间到来的接收方等待租约（`TestKeepalive`、`TestKeepalive_ReceiverWaits`、`TestKeepalive_PreservesInputDuringPreparation`）。
 - `WithKeepaliveReplies()` 跳过保活应答丢弃阶段。主动通知和提示符回显均保留，超过缓冲上限仍由下一次接收处理（`TestKeepalive_PreserveReplies`）。

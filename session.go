@@ -96,7 +96,7 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 	}
 	s := &Session{
 		id: newID(), t: t, o: o, in: newInbox(), writing: make(chan struct{}, 1),
-		closeTransport: sync.OnceValue(t.Close), done: make(chan struct{}), finished: make(chan struct{}),
+		closeTransport: sync.OnceValue(func() error { return closeStream(t) }), done: make(chan struct{}), finished: make(chan struct{}),
 		pumpDone: make(chan struct{}), rxFilter: o.filter, life: newLifecycle(),
 		pending: vt.NewBuffer(o.terminal),
 	}
@@ -129,6 +129,25 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 	}
 	go s.readLoop()
 	return s, nil
+}
+
+// A transport may end its goroutine in Close. Keep that exit outside
+// OnceValue so every closer can join the pump and get the same safe result.
+func closeStream(t io.Closer) (err error) {
+	done := make(chan struct{})
+	go func() {
+		returned := false
+		defer func() {
+			if !returned {
+				err = transportFault(recover())
+			}
+			close(done)
+		}()
+		err = t.Close()
+		returned = true
+	}()
+	<-done
+	return err
 }
 
 // ID returns the process-unique session identifier used in events.

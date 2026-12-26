@@ -59,9 +59,18 @@ func TestRedactionHidesLoggedSendSizeOnly(t *testing.T) {
 			if _, err := s.Send(t.Context(), line); err != nil {
 				t.Fatal(err)
 			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, logged := logs.findWith("expect: session closed", "bytes_out"); logged != (mode == "none") {
+				t.Fatal("unexpected send size in close summary")
+			}
 			_, attrs, logged := logs.findWith("expect: event", "bytes")
 			if logged != (mode == "none") || logged && attrs["bytes"].Int64() != int64(len(line)) {
 				t.Fatal("unexpected send size in session log")
+			}
+			if _, _, logged := logs.findWith("expect: session closed", "bytes_in"); logged != (mode == "none") {
+				t.Fatal("unexpected receive size in close summary")
 			}
 			if sent != len(line) || s.Stats().Sent != int64(len(line)) {
 				t.Fatal("local byte accounting changed")

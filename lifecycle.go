@@ -169,12 +169,17 @@ func (s *Session) logClosed(ctx context.Context, closeErr error) {
 	if _, retired := errors.AsType[*WriteError](cause); retired {
 		level = slog.LevelWarn
 	}
-	s.log.LogAttrs(ctx, level, "expect: session closed",
+	attrs := []slog.Attr{
 		slog.Duration("lifetime", time.Since(st.Opened)),
 		slog.String("cause", string(classify(cause))),
-		slog.Int64("bytes_in", st.Received), slog.Int64("bytes_out", st.Sent),
 		slog.Int64("waits", st.Waits), slog.Int64("failures", st.Failures),
-		slog.String("close_err", string(classify(closeErr))))
+		slog.String("close_err", string(classify(closeErr))),
+	}
+	// In a login-only session even totals can identify a credential length.
+	if s.redactGen.Load() == 0 {
+		attrs = append(attrs, slog.Int64("bytes_in", st.Received), slog.Int64("bytes_out", st.Sent))
+	}
+	s.log.LogAttrs(ctx, level, "expect: session closed", attrs...)
 }
 
 // keepalive sends the line ending whenever the session has been idle for
