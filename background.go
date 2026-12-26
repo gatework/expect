@@ -156,6 +156,9 @@ func (b *Background) status() error {
 }
 
 func (b *Background) run(ctx context.Context, w *waiter) {
+	// A completion observer may exit this goroutine while unwinding.
+	defer close(b.done)
+	defer b.cancel()
 	normal := false
 	start := time.Now()
 	defer func() {
@@ -177,8 +180,6 @@ func (b *Background) run(ctx context.Context, w *waiter) {
 		}
 		m.l.release()
 		b.s.emitWait(ctx, OpBackground, b.r, start, b.err)
-		b.cancel()
-		close(b.done)
 	}()
 	_, b.r, b.err = w.wait(ctx)
 	normal = true

@@ -11,6 +11,8 @@
 - 预读队列达到 256 KiB 时暂停入队，接收方取走后继续。逐字节读取可合并，部分块不会提前复用。跨块的奇偶位、空字节与终端控制序列处理保持一致（`TestInbox_Backpressure`、`TestInbox_ReadBuffers`、`TestSession_ReadBufferBoundaries`）。
 - `Close` 幂等，返回同一错误，打断等待和写入，汇合读泵并刷新脱敏尾部。关闭不等待用例处理器（`TestSession_CloseInterruptsExpect`、`TestTap_Failure`）。
 - 测试无 goroutine 泄漏（各包 `TestMain` 中的 goleak）。
+- 单个观察者 panic 不影响同一事件的后续观察者。观察者调用 `runtime.Goexit` 仍会结束当前 goroutine，后台等待会通知完成，保活会交还接收租约（`TestObserverPanicIsolated`、`TestObserverExitReleasesWorkers`）。
+- 从安装脱敏规则或凭据起，调试日志省略单次发送长度。进程内观察者和 `Stats` 仍接收准确计数（`TestRedactionHidesLoggedSendSizeOnly`）。
 - `Done`/`Err` 报告输入结束、`Close` 或会话作废中最先发生的原因。仅输入结束时，待处理输入仍可匹配（`TestSession_DoneOnPeerClose`、`TestSession_ErrAfterCloseAndRetire`）。`Stats` 报告计数与空闲时长（`TestSession_Stats`）。
 - 保活只在空闲且无接收方时发送。直到写入准入前已入队的通知均保留，即使它们超过缓冲上限。其后静默窗口内的新输入视为保活应答。期间到来的接收方等待租约（`TestKeepalive`、`TestKeepalive_ReceiverWaits`、`TestKeepalive_PreservesInputDuringPreparation`）。
 - `WithKeepaliveReplies()` 跳过保活应答丢弃阶段。主动通知和提示符回显均保留，超过缓冲上限仍由下一次接收处理（`TestKeepalive_PreserveReplies`）。
@@ -46,7 +48,7 @@
 ## 写入
 
 - 使用 `WithEmptyInput()` 时，`Exchange` 在等待其他写入完成后、进入传输前检查待处理输入。已有输入时返回 `ErrPendingInput`，保留输入且本次写入为零字节，即使同时设置了 `WithEcho`（`TestExchange_PendingInputAtAdmission`）。
-- 启用该选项后，匹配处理器以回调上下文向原会话调用 `Send` 或 `SendLine` 时，会检查剩余数据和排队输入。处理器返回后应答权限失效。拒绝应答时，已发的命令仍保留发送回执（`TestEmptyInputProtectsHandlerReplies`、`TestEmptyInputExpiresAfterHandler`、`TestExchange_ReplyAdmissionPreservesReceipt`）。
+- 启用该选项后，匹配处理器以回调上下文向原会话发送字节时，会在首个分片进入传输前检查剩余数据和排队输入。处理器返回后应答权限失效，设置新超时也不能续用。拒绝应答时，已发的命令仍保留发送回执（`TestEmptyInputProtectsHandlerReplies`、`TestEmptyInputExpiresAfterHandler`、`TestEmptyInputChecksFirstPacedByte`、`TestExchange_ReplyAdmissionPreservesReceipt`）。
 - 未启用 `WithEmptyInput()` 时，`WithEcho` 和 `WithEchoWait` 在写入准入时清理旧输入，排队期间取消会保留待处理输入。响应搜索窗口不限制命令回显。回显可跨块、跨行、跨 UTF-8 字符边界（`TestExchange_EchoDuringWriterQueue`、`TestExchange_EchoCanceledBeforeWrite`、`TestExchange_EchoOutsideSearchWindow`、`FuzzEchoChunks`）。
 - 分字节发送部分成功后，Pacer 异常退出会退役会话并保留已写字节数（`TestSession_PacerAbortsPartialWrite`）。
 - TCP 对端关闭写方向后，仍可匹配剩余输入并回写。写入受阻时取消会退役会话，返回的字节数与统计一致（`make stress` 在本机回环地址运行 `TestTCP_HalfClose`、`TestTCP_CancelBlockedWrite`）。

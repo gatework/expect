@@ -61,7 +61,8 @@ type Session struct {
 	txFilter *redact.Filter
 	tap      *tapState // nil unless WithTap was set
 	// redactGen changes whenever secrets or rules are added, so copies of
-	// rxFilter held by Interact and Relay can catch up.
+	// rxFilter held by Interact and Relay can catch up. Zero means no
+	// redaction has been configured.
 	redactGen atomic.Uint64
 
 	// scope ends when the session closes; it bounds handler contexts. It
@@ -108,6 +109,9 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 		if s.dec == nil {
 			return nil, configError("charset", "nil decoder")
 		}
+	}
+	if s.rxFilter.Active() {
+		s.redactGen.Store(1)
 	}
 	if o.tap != nil {
 		s.txFilter = s.rxFilter.Clone()

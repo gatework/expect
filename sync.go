@@ -66,10 +66,10 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 // for preceding writes. ErrPendingInput preserves the received data
 // even if WithEcho was supplied.
 //
-// A handler using its callback context to Send or SendLine to its own
-// session gets the same protection during a wait. Replies require an
-// empty remainder and no input queued at admission. A callback cannot
-// use its guarded context to send a late answer after it returns.
+// The same check applies when a handler uses its callback context to
+// send bytes to its own session, including slow, paced and NUL writes.
+// Replies require an empty remainder and no input queued at the first
+// write. A callback cannot use that context to send a late answer.
 func WithEmptyInput() MatchOption {
 	return func(o *matchOptions) error { o.emptyInput = true; return nil }
 }
@@ -100,12 +100,12 @@ func (g *replyGuard) check() error {
 	return g.readErr
 }
 
-func (s *Session) replyCheck(ctx context.Context) func() error {
+func (s *Session) checkReply(ctx context.Context) error {
 	guard, _ := ctx.Value(replyKey{}).(*replyGuard)
 	if guard == nil || guard.s != s {
 		return nil
 	}
-	return guard.check
+	return guard.check()
 }
 
 // WithEcho makes Exchange synchronize on the echo of its line before

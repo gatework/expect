@@ -4,6 +4,11 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-26
+
+- Recheck pending input at the write boundary, including paced sends and expired handler contexts.
+- Isolate observer failures, preserve session cleanup and keep secret write lengths out of events.
+
 ## [0.10.0] - 2026-12-25
 
 ### Added
