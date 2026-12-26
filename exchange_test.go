@@ -538,8 +538,68 @@ func TestEmptyInputExpiresAfterHandler(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(<-reply), time.Second)
 		defer cancel()
-		if n, err := s.SendLine(ctx, "expired"); n != 0 || !errors.Is(err, expect.ErrPendingInput) || s.Err() != nil {
-			t.Fatalf("expired answer: n=%d err=%v", n, err)
+		check := func(n int, err error) {
+			t.Helper()
+			if n != 0 || !errors.Is(err, expect.ErrPendingInput) || s.Err() != nil {
+				t.Fatalf("expired answer: n=%d err=%v session=%v", n, err, s.Err())
+			}
+		}
+		check(s.SendLine(ctx, "expired"))
+		check(s.SendSlow(ctx, "expired", 1, time.Second))
+		check(s.SendPaced(ctx, "expired", func(int) time.Duration { return 0 }))
+		check(s.SendNull(ctx, 1))
+		late, err := s.Exchange(ctx, "expired", nil, expect.WithEcho())
+		check(late.Written, err)
+	})
+}
+
+func TestEmptyInputChecksFirstPacedByte(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		q := lit("confirm", "ask?")
+		q.Handler = func(ctx context.Context, sender *expect.Session, _ expect.Result) (expect.Action, error) {
+			ctx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			_, err := sender.SendPaced(ctx, "yes", func(int) time.Duration {
+				p.say("ready#")
+				synctest.Wait()
+				return 0
+			})
+			return expect.Return, err
+		}
+		p.say("ask?")
+		_, err := s.Expect(t.Context(), []expect.Case{q}, expect.WithEmptyInput())
+		if !errors.Is(err, expect.ErrPendingInput) || s.Err() != nil {
+			t.Fatalf("pending input: err=%v session=%v", err, s.Err())
+		}
+		if _, err := s.Poll(t.Context(), []expect.Case{lit("new", "ready#")}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A late prompt and a question can arrive in one transport read. The
+// original write stays acknowledged by the transport, never the stale reply.
+func TestExchangeGuardedSessionRulePreservesTrailingInput(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithWriteTimeout(time.Second))
+		q := lit("question", "continue?")
+		q.Handler = expect.ReplyLineThenContinue("Y")
+		if err := s.SetRules([]expect.Case{q}, nil); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			p.hear("query\n")
+			p.say("query\r\ncontinue?new#")
+		}()
+		r, err := s.Exchange(t.Context(), "query", []expect.Case{lit("done", "done#")}, expect.WithEmptyInput(), expect.WithEcho())
+		if !errors.Is(err, expect.ErrPendingInput) || !r.Sent || r.Written != len("query\n") || s.Err() != nil {
+			t.Fatalf("guarded exchange: %+v, %v", r, err)
+		}
+		if _, err := s.Poll(t.Context(), []expect.Case{lit("prompt", "new#")}); err != nil {
+			t.Fatal("trailing prompt lost", err)
 		}
 	})
 }

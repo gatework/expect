@@ -55,12 +55,12 @@ type writeDeadliner interface {
 // Sends are serialized. An error before the write leaves the session
 // usable; an error after it closes the session and is a *WriteError.
 func (s *Session) Send(ctx context.Context, text string) (int, error) {
-	return s.send(ctx, []byte(text), sendOptions{beforeWrite: s.replyCheck(ctx)})
+	return s.send(ctx, []byte(text), sendOptions{})
 }
 
 // SendLine writes text followed by the line ending (WithLineEnding).
 func (s *Session) SendLine(ctx context.Context, text string) (int, error) {
-	return s.sendLine(ctx, text, s.replyCheck(ctx))
+	return s.sendLine(ctx, text, nil)
 }
 
 func (s *Session) sendLine(ctx context.Context, text string, beforeWrite func() error) (int, error) {
@@ -271,7 +271,16 @@ func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite
 	}
 	// Encoding, notifying a tap and installing a deadline can take time.
 	// Recheck cancellation before admitting this chunk to the transport.
-	if err := s.writeContextErr(ctx); err != nil {
+	err := s.writeContextErr(ctx)
+	// Check the handler's authority at the first byte of every send.
+	// Later chunks may already have an echo queued from this very reply.
+	if err == nil && prior == 0 {
+		err = s.checkReply(ctx)
+	}
+	if err == nil && beforeWrite != nil {
+		err = beforeWrite()
+	}
+	if err != nil {
 		if dl != nil {
 			_ = dl.SetWriteDeadline(time.Time{})
 		}
@@ -279,14 +288,6 @@ func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite
 			return 0, &WriteError{Written: prior, Cause: err}
 		}
 		return 0, err
-	}
-	if beforeWrite != nil {
-		if err := beforeWrite(); err != nil {
-			if dl != nil {
-				_ = dl.SetWriteDeadline(time.Time{})
-			}
-			return 0, err
-		}
 	}
 	return s.writeTransport(ctx, p, prior, dl)
 }

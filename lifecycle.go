@@ -200,11 +200,11 @@ func (s *Session) keepalive(ctx context.Context, interval time.Duration) {
 			continue
 		}
 		s.keepaliveOnce(ctx, l)
-		l.release()
 	}
 }
 
 func (s *Session) keepaliveOnce(ctx context.Context, l *lease) {
+	defer l.release()
 	ctx, cancel := context.WithTimeout(ctx, keepaliveBound)
 	defer cancel()
 	select {

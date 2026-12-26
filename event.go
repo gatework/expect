@@ -81,7 +81,9 @@ type Event struct {
 }
 
 // Observer receives events synchronously on the goroutine that completed
-// the operation. It must be fast and must not call the Session.
+// the operation. It must be fast and must not call the Session. A panic
+// is isolated to that observer. Observers must return normally: Goexit
+// terminates the calling goroutine, including when it is a worker.
 type Observer func(Event)
 
 func (s *Session) emitWait(ctx context.Context, op Operation, r Result, start time.Time, err error) {
@@ -96,8 +98,14 @@ func (s *Session) emit(ctx context.Context, ev Event) {
 	}
 	s.count(ev)
 	for _, observe := range s.o.observers {
-		observe(ev)
+		notifyObserver(observe, ev)
 	}
+}
+
+// Never log a panic value supplied by application code.
+func notifyObserver(observe Observer, ev Event) {
+	defer func() { _ = recover() }()
+	observe(ev)
 }
 
 // logEvent writes ev to the session logger.
@@ -109,7 +117,9 @@ func (s *Session) logEvent(ctx context.Context, ev Event) {
 	if ev.Scope != "" && ev.Scope != ScopeCase {
 		attrs = append(attrs, slog.String("scope", string(ev.Scope)))
 	}
-	if ev.Bytes > 0 {
+	// With redaction enabled a single send can reveal the password length.
+	// Observers and Stats still receive exact counts for local accounting.
+	if ev.Bytes > 0 && (ev.Op != OpSend || s.redactGen.Load() == 0) {
 		attrs = append(attrs, slog.Int("bytes", ev.Bytes))
 	}
 	if ev.Duration > 0 {

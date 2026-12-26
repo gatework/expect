@@ -124,7 +124,7 @@ for the next receiver. They count towards the usual buffer limit.
 
 ## Documentation
 
-[design](docs/design.md) · [contracts](docs/contracts.md) · [quality review](docs/review.md) ·
+[design](docs/design.md) · [contracts](docs/contracts.md) · [MCP readiness](docs/mcp-readiness.md) · [quality review](docs/review.md) ·
 [ADR 0001](docs/adr/0001-expect-rewrite.md) · [glossary](GLOSSARY.md) ·
 [changelog](CHANGELOG.md)
 
