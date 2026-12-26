@@ -140,6 +140,10 @@ func (p *Process) createSuspended(program string, args []string, o options) (win
 	}
 	si := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
 	si.Cb = uint32(unsafe.Sizeof(si))
+	// Leave all three handles null so ConPTY supplies them even when
+	// the host's standard streams are redirected (for example, go test).
+	// https://github.com/microsoft/terminal/discussions/15814
+	si.Flags = windows.STARTF_USESTDHANDLES
 	cmdline, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{program}, args...)))
 	if err != nil {
 		return 0, fmt.Errorf("spawn: command line: %w", err)

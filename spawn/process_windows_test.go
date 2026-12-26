@@ -98,6 +98,14 @@ func TestConPTY_CloseAndResize(t *testing.T) {
 	if err := term.SetSize(30, 100); err != nil {
 		t.Fatal(err)
 	}
+	// cmd removes the caret. Matching the reply cannot succeed on an
+	// echo of the command itself.
+	if _, err := p.Session().Send(ctx, "echo round^trip\r"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Session().Expect(ctx, []expect.Case{{Pattern: expect.Literal("roundtrip")}}); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- p.Close() }()
 	select {

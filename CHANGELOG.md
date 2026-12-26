@@ -33,7 +33,8 @@ All notable changes are recorded here, following Keep a Changelog.
   retrying failed writes. Final Relay writes use the route's callback guard.
 - Borrowed regular expressions retain capture offsets, POSIX and Longest
   semantics across greedy previews on the supported Go versions.
-- Windows console resizing checks handle lifetime during shutdown.
+- Windows children use the pseudo console even when the parent redirects
+  standard streams. Console resizing checks handle lifetime during shutdown.
 - Session setup now precedes child execution.
   Unix Console coordinates Start, TTY and Close, and terminal controls
   keep the descriptor alive during each operation.
