@@ -55,6 +55,18 @@ discards pending input at write admission, including late replies that arrived
 while the command waited for another writer. `WithSearchWindow` limits response
 matching only. Never pass a password as a command to be echoed.
 
+If late input can invalidate a command, pass `expect.WithEmptyInput()`
+to `Exchange`. At write admission, queued input takes precedence over
+echo synchronization. The command stays unsent and the session keeps
+the input for inspection. On `expect.ErrPendingInput`, inspect the
+pending data before deciding how to proceed.
+
+The same option protects replies in a wait such as `Expect` or `Exchange`.
+Use the handler's context with `Send` or `SendLine` on the matched session.
+The built-in `Reply` and `ReplyLine` helpers already do this. If a reply
+is refused, check `Result.Sent` and `Result.Written` before taking action.
+They still describe the original command.
+
 When a wait fails, the logger reports the cases, pending size and time
 since the last input. `WithMatchTrace(n)` adds a redacted tail.
 

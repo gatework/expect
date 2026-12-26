@@ -55,15 +55,15 @@ type writeDeadliner interface {
 // Sends are serialized. An error before the write leaves the session
 // usable; an error after it closes the session and is a *WriteError.
 func (s *Session) Send(ctx context.Context, text string) (int, error) {
-	return s.send(ctx, []byte(text), sendOptions{})
+	return s.send(ctx, []byte(text), sendOptions{beforeWrite: s.replyCheck(ctx)})
 }
 
 // SendLine writes text followed by the line ending (WithLineEnding).
 func (s *Session) SendLine(ctx context.Context, text string) (int, error) {
-	return s.sendLine(ctx, text, nil)
+	return s.sendLine(ctx, text, s.replyCheck(ctx))
 }
 
-func (s *Session) sendLine(ctx context.Context, text string, beforeWrite func()) (int, error) {
+func (s *Session) sendLine(ctx context.Context, text string, beforeWrite func() error) (int, error) {
 	return s.send(ctx, []byte(text+s.o.lineEnding), sendOptions{beforeWrite: beforeWrite})
 }
 
@@ -137,7 +137,7 @@ func (s *Session) releaseWriter() { <-s.writing }
 type sendOptions struct {
 	chunk       int
 	pacer       Pacer
-	beforeWrite func() // unpaced lines only, at transport admission
+	beforeWrite func() error // unpaced writes only, at transport admission
 }
 
 // send serializes the entire operation, including paced writes.
@@ -250,7 +250,7 @@ func (s *Session) waitPace(ctx context.Context, d time.Duration) error {
 // writeAll writes p to the transport, bounded by ctx and the write
 // timeout. A transport with write deadlines is interrupted through them;
 // any other transport is closed to interrupt it.
-func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite func()) (int, error) {
+func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite func() error) (int, error) {
 	deadline := s.writeDeadline(ctx)
 	dl, _ := s.t.(writeDeadliner)
 	if dl != nil {
@@ -281,7 +281,12 @@ func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite
 		return 0, err
 	}
 	if beforeWrite != nil {
-		beforeWrite()
+		if err := beforeWrite(); err != nil {
+			if dl != nil {
+				_ = dl.SetWriteDeadline(time.Time{})
+			}
+			return 0, err
+		}
 	}
 	return s.writeTransport(ctx, p, prior, dl)
 }

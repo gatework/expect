@@ -25,6 +25,7 @@ type entry struct {
 // member is one session taking part in a wait: a single Expect has one,
 // a Group several.
 type member struct {
+	guardReplies     bool   // check handler sends against the input at the match
 	collect          bool   // record consumed bytes in out (WithOutput)
 	group            *Group // current membership bounds a group handler's context
 	forwarding       bool   // unmatched input is forwarded before trimming
@@ -78,9 +79,10 @@ func newEntries(cases []Case, scope RuleScope, s *Session) []entry {
 func newMember(l *lease, cases []Case, o matchOptions) *member {
 	return &member{
 		l: l, s: l.s, rewrites: l.s.rewrites,
-		cases:   newEntries(cases, ScopeCase, l.s),
-		call:    newEntries(o.rules, ScopeCall, l.s),
-		collect: o.output, remaining: cmp.Or(o.outLimit, -1),
+		cases:        newEntries(cases, ScopeCase, l.s),
+		call:         newEntries(o.rules, ScopeCall, l.s),
+		guardReplies: o.emptyInput,
+		collect:      o.output, remaining: cmp.Or(o.outLimit, -1),
 	}
 }
 
@@ -179,6 +181,13 @@ func (m *member) handle(ctx context.Context, e *entry, r Result, n int) outcome 
 
 // invoke applies the receiver's callback scope to the selected handler.
 func (m *member) invoke(ctx context.Context, handler Handler, r Result) (Action, error) {
+	if m.guardReplies {
+		// Capture the receive state while this goroutine owns it. A sender
+		// waiting for the writer must not touch lease state after return.
+		guard := &replyGuard{s: m.s, pending: len(m.s.rx) > 0 || m.l.overLimit(), readErr: m.s.rxErr}
+		defer guard.expired.Store(true)
+		ctx = context.WithValue(ctx, replyKey{}, guard)
+	}
 	if m.group != nil {
 		return m.group.invoke(ctx, handler, m.s, r)
 	}

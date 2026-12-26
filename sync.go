@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gatework/expect/internal/scan"
@@ -58,6 +59,53 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 	}
 	s.emit(ctx, Event{Op: OpDrain, Bytes: len(r.Before), Duration: time.Since(start), Err: classify(err)})
 	return r, err
+}
+
+// WithEmptyInput requires an Exchange to start with no pending input.
+// The check runs with both leases at transport admission, after waiting
+// for preceding writes. ErrPendingInput preserves the received data
+// even if WithEcho was supplied.
+//
+// A handler using its callback context to Send or SendLine to its own
+// session gets the same protection during a wait. Replies require an
+// empty remainder and no input queued at admission. A callback cannot
+// use its guarded context to send a late answer after it returns.
+func WithEmptyInput() MatchOption {
+	return func(o *matchOptions) error { o.emptyInput = true; return nil }
+}
+
+func (l *lease) checkEmpty() error {
+	l.pull()
+	if len(l.s.rx) > 0 || l.overLimit() {
+		return ErrPendingInput
+	}
+	return l.s.rxErr
+}
+
+type replyKey struct{}
+
+// A handler owns its match only until it returns. The inbox, unlike
+// the lease, can be inspected safely from a concurrent writer.
+type replyGuard struct {
+	s       *Session
+	pending bool
+	readErr error
+	expired atomic.Bool
+}
+
+func (g *replyGuard) check() error {
+	if g.expired.Load() || g.pending || g.s.in.ready() {
+		return ErrPendingInput
+	}
+	return g.readErr
+}
+
+func (s *Session) replyCheck(ctx context.Context) func() error {
+	guard, _ := ctx.Value(replyKey{}).(*replyGuard)
+	if guard == nil || guard.s != s {
+		return nil
+	}
+	return guard.check
 }
 
 // WithEcho makes Exchange synchronize on the echo of its line before

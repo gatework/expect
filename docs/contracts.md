@@ -45,7 +45,9 @@
 
 ## 写入
 
-- `WithEcho` 和 `WithEchoWait` 在写入准入时清理旧输入，排队期间取消会保留待处理输入。响应搜索窗口不限制命令回显。回显可跨块、跨行、跨 UTF-8 字符边界（`TestExchange_EchoDuringWriterQueue`、`TestExchange_EchoCanceledBeforeWrite`、`TestExchange_EchoOutsideSearchWindow`、`FuzzEchoChunks`）。
+- 使用 `WithEmptyInput()` 时，`Exchange` 在等待其他写入完成后、进入传输前检查待处理输入。已有输入时返回 `ErrPendingInput`，保留输入且本次写入为零字节，即使同时设置了 `WithEcho`（`TestExchange_PendingInputAtAdmission`）。
+- 启用该选项后，匹配处理器以回调上下文向原会话调用 `Send` 或 `SendLine` 时，会检查剩余数据和排队输入。处理器返回后应答权限失效。拒绝应答时，已发的命令仍保留发送回执（`TestEmptyInputProtectsHandlerReplies`、`TestEmptyInputExpiresAfterHandler`、`TestExchange_ReplyAdmissionPreservesReceipt`）。
+- 未启用 `WithEmptyInput()` 时，`WithEcho` 和 `WithEchoWait` 在写入准入时清理旧输入，排队期间取消会保留待处理输入。响应搜索窗口不限制命令回显。回显可跨块、跨行、跨 UTF-8 字符边界（`TestExchange_EchoDuringWriterQueue`、`TestExchange_EchoCanceledBeforeWrite`、`TestExchange_EchoOutsideSearchWindow`、`FuzzEchoChunks`）。
 - 分字节发送部分成功后，Pacer 异常退出会退役会话并保留已写字节数（`TestSession_PacerAbortsPartialWrite`）。
 - TCP 对端关闭写方向后，仍可匹配剩余输入并回写。写入受阻时取消会退役会话，返回的字节数与统计一致（`make stress` 在本机回环地址运行 `TestTCP_HalfClose`、`TestTCP_CancelBlockedWrite`）。
 - 进入传输前取消写入不会发送字节，仍打开的会话可继续使用。进入传输后的失败关闭会话并返回 `*WriteError{Written}`，已进入传输的写入不重放。`Tap` 报错时会话退役（`TestSession_CancellationBeforeWriteAdmission`、`TestSession_WriteErrorRetires`、`TestTap_Failure`）。

@@ -4,6 +4,17 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
+### Added
+
+- `WithEmptyInput()` checks pending input immediately before an `Exchange`
+  writes to the transport. It returns `ErrPendingInput` and retains that
+  input, including when echo synchronization is enabled.
+- The option also protects handler replies sent through `Send` or
+  `SendLine` on the matched session with the callback context. A refused
+  reply preserves the initial command's `Result.Sent` and `Result.Written`.
+
 ## [0.9.0] - 2026-12-25
 
 ### Breaking changes

@@ -26,6 +26,9 @@ var (
 	// ErrUnencodable reports text the session charset (WithCharset)
 	// cannot represent; nothing was sent.
 	ErrUnencodable = errors.New("expect: text not representable in the session charset")
+	// ErrPendingInput reports a WithEmptyInput write declined at admission.
+	// No bytes of that write were sent. Earlier writes still count.
+	ErrPendingInput = errors.New("expect: input pending before send")
 	// ErrNoEcho reports a device that did not echo an Exchange line sent
 	// WithEcho; it wraps the cause, usually ErrTimeout.
 	ErrNoEcho = errors.New("expect: no echo of the line sent")

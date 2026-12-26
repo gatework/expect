@@ -49,8 +49,9 @@ func (s *Session) receiveCases(ctx context.Context, op Operation, cases []Case, 
 // Exchange sends line followed by the line ending, then waits like
 // Expect. It takes the input before sending, so a busy session fails with
 // ErrBusy without sending anything; the relative timer starts after the
-// send. Unless WithEcho or WithEchoWait is used with a nonempty line,
-// input that arrived before the call stays pending and is matched first.
+// send. By default earlier input stays pending and is matched first.
+// WithEcho or WithEchoWait discards it for a nonempty line. WithEmptyInput
+// instead refuses the write when input is pending, even with echo enabled.
 //
 // It always collects Result.Output (see WithOutput): the answered
 // confirmations, pagers and the returning case, in order. On failure the
@@ -71,13 +72,16 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	// acquiring the writer and completing all fallible preparation.
 	var stale int
 	var echo Pattern
-	var beforeWrite func()
+	var beforeWrite func() error
 	if o.echo && line != "" {
 		echo, err = echoPattern(line)
 		if err != nil {
 			return failed(s.id, s.rx), err
 		}
-		beforeWrite = func() { stale = l.discard() }
+		beforeWrite = func() error { stale = l.discard(); return nil }
+	}
+	if o.emptyInput {
+		beforeWrite = l.checkEmpty
 	}
 	written, sendErr := s.sendLine(ctx, line, beforeWrite)
 	defer func() {

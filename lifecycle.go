@@ -221,7 +221,7 @@ func (s *Session) keepaliveOnce(ctx context.Context, l *lease) {
 	}
 	// Input can arrive while encoding, notifying a tap or setting the deadline.
 	// Only bytes queued after write admission belong to the drain.
-	send := sendOptions{beforeWrite: func() { l.pull() }}
+	send := sendOptions{beforeWrite: func() error { l.pull(); return nil }}
 	if n, err := s.sendLocked(ctx, []byte(s.o.lineEnding), send); err != nil || n == 0 {
 		return
 	}
