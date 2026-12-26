@@ -1,8 +1,8 @@
 # expect
 
-Go 1.26+ engine for automated conversations with network devices and other
-interactive peers: wait for prompts and questions, answer them, never lose
-input or replay a write, and keep a redacted transcript of every session.
+Go 1.26+ stream engine for network devices and interactive peers.
+Wait for prompts, answer questions and pass input between receivers
+without losing buffered data or replaying writes.
 It is the stream layer under [net-connector](https://github.com/gatework/net-connector).
 
 ```sh
@@ -12,14 +12,15 @@ go get github.com/gatework/expect
 ## Minimal use
 
 ```go
-s, err := expect.NewSession(stream, expect.WithLineEnding("\r"), expect.WithLabel("10.0.0.1"))
+s, err := expect.NewSession(stream,
+	expect.WithLineEnding("\r"),
+	expect.WithLabel("10.0.0.1"),
+	expect.WithRedaction([]string{password}),
+)
 if err != nil {
 	return err
 }
 defer s.Close()
-if err := s.Redact(password); err != nil {
-	return err
-}
 
 r, err := s.Expect(ctx, []expect.Case{
 	{Name: "password", Pattern: expect.Literal("Password:"), Handler: expect.Then(expect.ReplyLine(password))},
@@ -54,45 +55,40 @@ discards pending input at write admission, including late replies that arrived
 while the command waited for another writer. `WithSearchWindow` limits response
 matching only. Never pass a password as a command to be echoed.
 
-When a wait fails, the session logger gets one Info line with the cases,
-the pending size, the device's silence and the transcript to open;
-`WithMatchTrace(n)` adds a redacted tail of what the device sent. A
-transcript recorded on a real device replays offline with
-`expecttest.Replay`.
+When a wait fails, the logger reports the cases, pending size and time
+since the last input. `WithMatchTrace(n)` adds a redacted tail.
 
-## Session transcripts
+## Application-owned recording
 
-Every session is recorded by default under `~/.local/share/gatework/expect/<date>/` as
-`log` (grep-friendly, `<<` received / `>>` sent) and `cast` (replay with
-`asciinema play`); `jsonl` adds one event per match, send and close. Secrets
-registered with `Redact` and `RedactPattern` are masked.
+Sessions do not read recording settings, create files or manage retention.
+`WithObserver` receives operation metadata. Applications that need a copy
+of the conversation can supply `WithTap(t)` and implement two methods.
 
-Register secrets before sending or receiving them. The log and cast keep
-prompts and replies in order, even when a line rule needs more input to
-decide what to mask. A partial line can delay both streams until a newline
-or session close. When the lookahead limit is reached, the recorder masks
-undecided bytes conservatively. When Interact or Relay returns a live stream
-mid-line, line rules may mask more text than they would on a completed line.
-Use `errors.Is` and `errors.As` to inspect wrapped I/O errors without logging
-private driver messages. See [recording details](docs/design.md#录像).
+```go
+type Tap interface {
+	Received(p []byte) error
+	Sent(p []byte) error
+}
+```
 
-| Setting | Variable | Default |
-| --- | --- | --- |
-| on/off | `EXPECT_RECORD` | `on` |
-| directory | `EXPECT_RECORD_DIR` | `~/.local/share/gatework/expect` |
-| formats | `EXPECT_RECORD_FORMATS` | `log,cast` |
-| file cap (MB) | `EXPECT_RECORD_MAX_SIZE` | `100` |
-| retention | `EXPECT_RECORD_MAX_AGE` | `720h` |
-| fail session on recording error | `EXPECT_RECORD_REQUIRED` | `off` |
+Install `WithRedaction(secrets, patterns...)` before the first read.
+Use `Session.Redact` and `Session.RedactPattern` for additional rules.
+The tap sees redacted input before terminal filtering, and outgoing text
+before transport I/O. Use the send result for the actual byte count.
 
-Use `expect.WithRecorder(r)` with a `record.Config` or
-`expect.WithoutRecording()` to override the environment.
+Tap calls run synchronously in conversation order. Copy any bytes you
+need to retain, return promptly and avoid calling back into the session.
+An error ends the session. Handle optional delivery failures in the tap
+itself. `Session.Close` flushes the masked tail and leaves the tap open
+for its owner. See the [migration notes](docs/adr/0002-application-recording.md).
 
-For application-owned storage, `record.Config.OpenSinkContext` supplies a
-`record.ContextSink` per format. Honor the context in the opener and sink
-methods. `SinkTimeout` defaults to five seconds per open, write, or close.
-The recorder applies backpressure while writing. `OpenSink` destinations
-manage their own I/O deadlines.
+## Keepalives and asynchronous input
+
+By default keepalives are off. With `expect.WithKeepalive(interval)` the
+session discards input after sending an idle line until 200 ms of quiet,
+up to five seconds. A notice arriving then can look like a reply. Add
+`expect.WithKeepaliveReplies()` to retain both notices and prompt echoes
+for the next receiver. They count towards the usual buffer limit.
 
 ## Capabilities
 
@@ -106,23 +102,30 @@ manage their own I/O deadlines.
 | Bound a wait | `WithTimeout`, `WithIdleTimeout`, `Case.Limit`, `WithSearchWindow` |
 | Large output | `WithStreamingFallback`, `WithBufferLimit` |
 | Send | `Send`, `SendLine`, `SendSlow`, `SendPaced`, `SendNull`, `SendBreak` |
-| Observe | `WithLogger`, `WithObserver`, `WithMatchTrace`, `Session.Transcript`, `Session.Stats` |
-| Lifecycle | `Session.Done`, `Session.Err`, `WithKeepalive`, `Session.Resize` |
+| Observe | `WithLogger`, `WithObserver`, `WithMatchTrace`, `WithTap`, `WithRedaction`, `Session.Stats` |
+| Lifecycle | `Session.Done`, `Session.Err`, `WithKeepalive`, `WithKeepaliveReplies`, `Session.Resize` |
 | Hand over | `Interact`, `InteractTerminal` |
 | Several sessions | `Group`, `Relay` |
 | Asynchronous watch | `StartBackground` (`Pause`, `Resume`, `Stop`, `Wait`) |
 | Local programs | `spawn.Start`, `spawn.NewConsole` |
-| Tests | `expecttest.Pipe` scripted peers, `expecttest.Replay` and `record.ReadCast` for recorded transcripts |
+| Tests | `expecttest.Pipe` scripted peers and `expecttest.HearMasked` for redacted inputs |
 
 ## Documentation
 
-[design](docs/design.md) · [contracts](docs/contracts.md) ·
+[design](docs/design.md) · [contracts](docs/contracts.md) · [quality review](docs/review.md) ·
 [ADR 0001](docs/adr/0001-expect-rewrite.md) · [glossary](GLOSSARY.md) ·
 [changelog](CHANGELOG.md)
 
 ## Tests
 
 `make check` runs the shared gates plus Windows cross-compilation, FreeBSD
-vet, bounded fuzzing, a benchmark smoke run and the example. Tests use
-`net.Pipe` scripted peers and local PTYs; they are not real-device evidence.
-Windows ConPTY is cross-compiled only.
+vet, bounded fuzzing, a benchmark smoke run and the example. `make stress`
+repeats concurrency, replay and TCP tests with the race detector under
+one and four logical CPUs. The TCP tests bind ephemeral ports on
+`127.0.0.1` and need no external services. Set `STRESS_COUNT` to override
+the default of 20 repetitions per CPU setting.
+
+CI also defines native macOS and Windows jobs. Confirm the Windows job on
+the candidate revision before relying on ConPTY. Scripted peers, local PTYs
+and replay cover session behavior. See the [release checks](docs/review.md)
+for the separate device acceptance criteria.

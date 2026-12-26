@@ -52,7 +52,8 @@ func (unsupportedError) Unwrap() error   { return errors.ErrUnsupported }
 // of the data, so the write must not be replayed. Error never prints the
 // payload or the cause; Unwrap exposes the cause.
 type WriteError struct {
-	// Written is the number of bytes the transport accepted.
+	// Written counts bytes confirmed by the transport. If a write
+	// reports an impossible count, only earlier chunks are counted.
 	Written int
 	Cause   error
 }

@@ -116,7 +116,7 @@ func TestSession_CloseWarnsStuckTransport(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var logs logSink
-		s, err := expect.NewSession(&stuckConn{release: make(chan struct{})}, expect.WithoutRecording(), expect.WithLogger(slog.New(&logs)))
+		s, err := expect.NewSession(&stuckConn{release: make(chan struct{})}, expect.WithLogger(slog.New(&logs)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +133,7 @@ func TestSession_LifecycleLogs(t *testing.T) {
 	var logs logSink
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close() })
-	s, err := expect.NewSession(local, expect.WithoutRecording(), expect.WithLogger(slog.New(&logs)), expect.WithTerminalFilter())
+	s, err := expect.NewSession(local, expect.WithLogger(slog.New(&logs)), expect.WithTerminalFilter())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestBackground_PanicLogsStack(t *testing.T) {
 	var logs logSink
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close() })
-	s, err := expect.NewSession(local, expect.WithoutRecording(), expect.WithLogger(slog.New(&logs)))
+	s, err := expect.NewSession(local, expect.WithLogger(slog.New(&logs)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,6 +311,80 @@ func TestKeepalive_SkipsActiveWriter(t *testing.T) {
 		cancel()
 		if err := <-sending; !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
+		}
+	})
+}
+
+// preparingConn pauses the keepalive after it has reserved the writer
+// but before it has written anything to the transport.
+type preparingConn struct {
+	net.Conn
+	preparing chan struct{}
+	resume    chan struct{}
+}
+
+func (c *preparingConn) SetWriteDeadline(d time.Time) error {
+	if !d.IsZero() {
+		close(c.preparing)
+		<-c.resume
+	}
+	return c.Conn.SetWriteDeadline(d)
+}
+
+func TestKeepalive_PreservesInputDuringPreparation(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{32, 3} {
+		synctest.Test(t, func(t *testing.T) {
+			local, remote := net.Pipe()
+			defer remote.Close()
+			c := &preparingConn{local, make(chan struct{}), make(chan struct{})}
+			s, err := expect.NewSession(c, expect.WithKeepalive(time.Minute), expect.WithBufferLimit(limit))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			<-c.preparing
+			p := peer{t, remote}
+			p.say("notice")
+			synctest.Wait()
+			close(c.resume)
+			p.hear("\n")
+			p.say("reply")
+			time.Sleep(time.Second)
+			want := expect.ErrTimeout
+			if limit < len("notice") {
+				want = expect.ErrBufferLimit
+			}
+			r, err := s.Poll(t.Context(), nil)
+			if !errors.Is(err, want) || r.Before != "notice" {
+				t.Fatalf("limit %d: pending %q, err %v, want notice and %v", limit, r.Before, err, want)
+			}
+			if _, err := s.Poll(t.Context(), []expect.Case{lit("read", "notice")}); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := s.Poll(t.Context(), nil); !errors.Is(err, expect.ErrTimeout) || r.Before != "" {
+				t.Fatalf("keepalive leaked %q, err %v", r.Before, err)
+			}
+		})
+	}
+}
+
+func TestKeepalive_PreserveReplies(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithKeepaliveReplies(), expect.WithKeepalive(time.Minute), expect.WithBufferLimit(8))
+		p.hear("\n")
+		const burst = "notice\r\nrouter#"
+		p.say(burst)
+		synctest.Wait()
+		start := time.Now()
+		r, err := s.Poll(t.Context(), nil)
+		if !errors.Is(err, expect.ErrBufferLimit) || r.Before != burst || !time.Now().Equal(start) {
+			t.Fatalf("poll after keepalive took %v, got %q and %v", time.Since(start), r.Before, err)
+		}
+		r, err = s.Poll(t.Context(), []expect.Case{lit("prompt", "router#")})
+		if err != nil || r.Before != "notice\r\n" || r.Match != "router#" {
+			t.Fatalf("notice %q, prompt %q, err %v", r.Before, r.Match, err)
 		}
 	})
 }

@@ -26,7 +26,7 @@ const (
 // ErrUnsupported reports a capability the platform does not offer.
 var ErrUnsupported = fmt.Errorf("spawn: %w", errors.ErrUnsupported)
 
-// Option configures Start.
+// Option configures Start. Options copy caller-supplied slices when created.
 type Option func(*options) error
 
 type options struct {
@@ -81,8 +81,9 @@ func WithDir(dir string) Option {
 // WithEnv sets the child's environment ("KEY=value"); nil inherits the
 // parent's.
 func WithEnv(env []string) Option {
+	env = slices.Clone(env)
 	return func(o *options) error {
-		o.env = slices.Clone(env)
+		o.env = env
 		return nil
 	}
 }
@@ -107,9 +108,9 @@ func WithRaw() Option {
 	}
 }
 
-// WithSessionOptions configures the Session. WithWindow is set from the
-// terminal size unless given here.
+// WithSessionOptions configures the Session on the terminal.
 func WithSessionOptions(opts ...expect.SessionOption) Option {
+	opts = slices.Clone(opts)
 	return func(o *options) error {
 		o.session = append(o.session, opts...)
 		return nil
@@ -127,8 +128,4 @@ func applyOptions(opts []Option) (options, error) {
 		}
 	}
 	return o, nil
-}
-
-func (o options) sessionOptions() []expect.SessionOption {
-	return append([]expect.SessionOption{expect.WithWindow(o.cols, o.rows)}, o.session...)
 }

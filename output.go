@@ -3,6 +3,7 @@ package expect
 import (
 	"bytes"
 	"io"
+	"sync"
 
 	"github.com/gatework/expect/internal/redact"
 )
@@ -16,8 +17,8 @@ type outputFilter struct {
 }
 
 func (s *Session) newOutputFilter() *outputFilter {
-	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
+	s.redactMu.Lock()
+	defer s.redactMu.Unlock()
 	return &outputFilter{s: s, f: s.rxFilter.Clone(), gen: s.redactGen.Load()}
 }
 
@@ -55,23 +56,40 @@ func (o *outputFilter) sync() {
 	if o.s.redactGen.Load() == o.gen {
 		return
 	}
-	o.s.diagMu.Lock()
-	defer o.s.diagMu.Unlock()
+	o.s.redactMu.Lock()
+	defer o.s.redactMu.Unlock()
 	o.f.Sync(o.s.rxFilter)
 	o.gen = o.s.redactGen.Load()
 }
 
-// writeOutput reports partial delivery without retrying a borrowed writer.
-func writeOutput(dst io.Writer, p []byte) error {
+// outputWriter remembers failures across normal writes and finalization.
+// Only Relay routes sharing an output need the lock.
+type outputWriter struct {
+	dst io.Writer
+	mu  *sync.Mutex
+	err error
+}
+
+func (w *outputWriter) write(p []byte) error {
 	if len(p) == 0 {
 		return nil
 	}
-	n, err := dst.Write(p)
-	if err != nil {
-		return &streamError{op: "write output", cause: err}
+	if w.mu != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
 	}
-	if n != len(p) {
-		return io.ErrShortWrite
+	if w.err == nil {
+		// A panic or Goexit must also stop sibling routes using this writer.
+		w.err = io.ErrClosedPipe
+		n, err := w.dst.Write(p)
+		switch {
+		case err != nil:
+			w.err = &streamError{op: "write output", cause: err}
+		case n != len(p):
+			w.err = io.ErrShortWrite
+		default:
+			w.err = nil
+		}
 	}
-	return nil
+	return w.err
 }

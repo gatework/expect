@@ -57,6 +57,7 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 	defer w.idle.stop()
 	defer w.stopSettle()
 	pull := true
+	pollExpired := false
 	for {
 		if len(w.members) == 0 {
 			return nil, failed("", nil), ErrNoSessions
@@ -79,11 +80,18 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 			pull = !w.noWait
 		}
 		if out.m == nil {
-			if w.noWait {
+			switch {
+			case !w.noWait:
+				out = w.await(ctx)
+			case pollExpired:
+				m := w.members[0]
+				return m, m.pending(), ErrTimeout
+			default:
+				// A Poll has only one timeout. Its handler may replace
+				// rules and continue scanning the same snapshot.
+				pollExpired = true
 				out = w.timeout(ctx)
-				return out.m, out.r, out.err
 			}
-			out = w.await(ctx)
 		}
 		if !w.continueAfter(&out) {
 			return out.m, out.r, out.err
@@ -125,8 +133,8 @@ func (w *waiter) continueAfter(out *outcome) bool {
 	return true
 }
 
-// A timer can win a select against cancellation or a member's wakeup.
-// Check the entire group before dispatching a timeout to any member.
+// Check the entire group before each round and after a timer fires.
+// A ready match on the next member must not hide another member's Close.
 func (w *waiter) interrupted(ctx context.Context) outcome {
 	if err := ctx.Err(); err != nil {
 		m := w.members[0]
@@ -181,6 +189,11 @@ func (w *waiter) readyTimeout(ctx context.Context) outcome {
 // member after the one that last matched.
 func (w *waiter) step(ctx context.Context, pull bool) outcome {
 	n := len(w.members)
+	if n > 1 {
+		if out := w.interrupted(ctx); out.m != nil {
+			return out
+		}
+	}
 	for k := range n {
 		i := (w.next + k) % n
 		m := w.members[i]
@@ -336,10 +349,13 @@ func (w *waiter) streamOut(ctx context.Context, m *member) outcome {
 	m.l.consume(n)
 	m.reset()
 	act, err := m.invoke(ctx, w.o.stream, r)
+	if err != nil {
+		return m.failure(err)
+	}
 	if act == Continue {
 		act = ContinueKeepTimer
 	}
-	return outcome{m: m, r: r, act: act, err: err}
+	return outcome{m: m, r: r, act: act}
 }
 
 // cleanEOF reports whether err is io.EOF, possibly wrapped, and nothing

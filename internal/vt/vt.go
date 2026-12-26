@@ -9,6 +9,8 @@
 // erase the characters before them on the current line. Carriage returns,
 // line feeds and tabs pass through.
 //
+// CAN and SUB cancel a control string. A new ESC restarts an incomplete
+// CSI or escape sequence, even when it arrived in an earlier chunk.
 // A sequence split across chunks is removed as if it had arrived whole.
 // Erasure reaches back through pending text to the previous line feed.
 package vt
@@ -19,6 +21,8 @@ const (
 	esc = 0x1b
 	bel = 0x07
 	bs  = 0x08
+	can = 0x18
+	sub = 0x1a
 )
 
 type state uint8
@@ -59,7 +63,9 @@ func (f *filter) append(w *byteWindow, p []byte, spans *retainedSpans, start uin
 		case escape:
 			f.escape(c)
 		case escInter:
-			if c < 0x20 || c > 0x2f {
+			if c == esc {
+				f.st = escape
+			} else if c < 0x20 || c > 0x2f {
 				f.st = ground
 			}
 		case csi:
@@ -98,6 +104,8 @@ func (f *filter) escape(c byte) {
 
 func (f *filter) csi(out *sink, c byte) {
 	switch {
+	case c == esc:
+		f.st = escape
 	case c >= '0' && c <= '9':
 		if f.param < maxCount {
 			f.param = f.param*10 + int(c-'0')
@@ -119,7 +127,7 @@ func (f *filter) str(c byte) {
 	switch {
 	case f.st == strEsc && c == '\\':
 		f.st = ground
-	case c == bel:
+	case c == bel || c == can || c == sub:
 		f.st = ground
 	case c == esc:
 		f.st = strEsc

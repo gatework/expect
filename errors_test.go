@@ -68,7 +68,7 @@ func (t privateTransport) SetWriteDeadline(time.Time) error           { return t
 func TestErrors_PrivateTransport(t *testing.T) {
 	t.Parallel()
 	cause := privateIOError("private transport details")
-	s, err := expect.NewSession(privateTransport{cause: cause}, expect.WithoutRecording())
+	s, err := expect.NewSession(privateTransport{cause: cause})
 	if err != nil {
 		t.Fatal(err)
 	}

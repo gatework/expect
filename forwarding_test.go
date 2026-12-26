@@ -79,7 +79,7 @@ func BenchmarkForwarding(b *testing.B) {
 			for b.Loop() {
 				conn := newChunkConn(body)
 				conn.eof = true
-				s, err := expect.NewSession(conn, expect.WithoutRecording())
+				s, err := expect.NewSession(conn)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -131,5 +131,53 @@ func TestForwardingReceivers_IncompleteLine(t *testing.T) {
 				t.Fatalf("continuation %q, err=%v", out.String(), err)
 			}
 		})
+	}
+}
+
+type failingOutput struct {
+	calls  int
+	failAt int
+	cause  error
+}
+
+func (w *failingOutput) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls >= w.failAt {
+		return 0, w.cause
+	}
+	return len(p), nil
+}
+
+func TestForwardingReceivers_FlushOnFailure(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"relay", "interact"} {
+		for _, failAt := range []int{0, 1, 2} {
+			t.Run(name+"/"+[]string{"handler", "output", "both"}[failAt], func(t *testing.T) {
+				t.Parallel()
+				s, p := pipe(t)
+				if err := s.RedactPattern(regexp.MustCompile(`^field (\w+) END ok$`)); err != nil {
+					t.Fatal(err)
+				}
+				p.say("complete\nfield fixture END")
+				var output strings.Builder
+				var dst io.Writer = &output
+				w := &failingOutput{failAt: failAt, cause: privateIOError("private output details")}
+				if failAt != 0 {
+					dst = w
+				}
+				cause := errors.New("handler failed")
+				stop := lit("end", " END")
+				stop.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+					return expect.Return, cause
+				}
+				err := forwardPending(t.Context(), s, dst, []expect.Case{stop}, name == "relay")
+				if errors.Is(err, cause) != (failAt != 1) || errors.Is(err, w.cause) != (failAt != 0) || w.calls != failAt {
+					t.Fatalf("output calls %d, err %v", w.calls, err)
+				}
+				if failAt == 0 && output.String() != "complete\nfield "+expect.Mask {
+					t.Fatalf("redacted tail %q", output.String())
+				}
+			})
+		}
 	}
 }

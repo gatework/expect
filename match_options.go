@@ -78,11 +78,13 @@ func WithMatchOrder(order MatchOrder) MatchOption {
 }
 
 // WithRules adds reusable cases matched after the wait's own cases and
-// before the session's After rules. Their Limit defaults to 1.
+// before the session's After rules. It copies cases at creation.
+// Their Limit defaults to 1.
 func WithRules(cases ...Case) MatchOption {
+	cases = slices.Clone(cases)
 	return func(o *matchOptions) error {
-		o.rules = slices.Clone(cases)
-		return validateRules(o.rules)
+		o.rules = cases
+		return validateRules(cases)
 	}
 }
 

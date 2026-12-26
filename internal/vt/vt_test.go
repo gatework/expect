@@ -25,6 +25,11 @@ func TestFilter(t *testing.T) {
 		{"cursor position is not erase", "ab", "\x1b[1;5Hc", "abc", false},
 		{"erase multibyte rune", "你好", "\b", "你", true},
 		{"esc esc", "", "\x1b\x1b[0mok", "ok", false},
+		{"interrupted CSI", "a\x1b[31", "\x1b[0mb", "ab", false},
+		{"interrupted charset", "a\x1b(", "\x1b[0mb", "ab", false},
+		{"cancelled title", "a\x1b]title", "\x18b", "ab", false},
+		{"cancelled string", "a\x1bPbody\x1b", "\x1ab", "ab", false},
+		{"interrupted cursor left", "ab\x1b[2", "\x1b[D!", "a!", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -37,6 +42,26 @@ func TestFilter(t *testing.T) {
 				t.Fatalf("got %q rewrote %v, want %q %v", got, rewrote, tt.want, tt.rewrote)
 			}
 		})
+	}
+}
+
+func TestBuffer_InterruptedEscapeHandoff(t *testing.T) {
+	t.Parallel()
+	for _, prefix := range []string{"peer\x1b[", "peer\x1b("} {
+		b := NewBuffer(true)
+		b.Append([]byte(prefix))
+		b.Consume(len(prefix), true)
+		const wire = "\x1b[32mready>\x1b[0m"
+		for i := range len(wire) {
+			b.Append([]byte(wire[i : i+1]))
+		}
+		if string(b.Bytes(true)) != wire || string(b.Bytes(false)) != "ready>" {
+			t.Fatalf("raw %q, text %q", b.Bytes(true), b.Bytes(false))
+		}
+		b.Consume(len("ready>"), false)
+		if string(b.Bytes(true)) != "\x1b[0m" || len(b.Bytes(false)) != 0 {
+			t.Fatalf("unexpected remainder: raw %q, text %q", b.Bytes(true), b.Bytes(false))
+		}
 	}
 }
 

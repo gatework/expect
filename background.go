@@ -39,7 +39,7 @@ func (s *Session) StartBackground(ctx context.Context, cases []Case, opts ...Mat
 	if !o.timeoutSet {
 		o.timeout = NoTimeout
 	}
-	l, err := s.acquire(ctx, nil)
+	l, err := s.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -56,13 +56,14 @@ func (s *Session) StartBackground(ctx context.Context, cases []Case, opts ...Mat
 
 // Pause waits for the running handler to return, freezes the relative
 // timers and releases the input. The parent context keeps running.
+// A completed wait returns ErrClosed.
 func (b *Background) Pause(ctx context.Context) error {
 	if err := b.pmu.Acquire(ctx, 1); err != nil {
 		return err
 	}
 	defer b.pmu.Release(1)
 	if b.paused {
-		return nil
+		return b.status()
 	}
 	ack := make(chan struct{})
 	pause := func(waitCtx context.Context, w *waiter) {
@@ -85,19 +86,20 @@ func (b *Background) Pause(ctx context.Context) error {
 }
 
 // Resume takes the input again. It returns ErrBusy while a foreground
-// receiver holds it; the Background then stays paused.
+// receiver holds it; the Background then stays paused. A completed
+// wait returns ErrClosed.
 func (b *Background) Resume(ctx context.Context) error {
 	if err := b.pmu.Acquire(ctx, 1); err != nil {
 		return err
 	}
 	defer b.pmu.Release(1)
 	if !b.paused {
-		return nil
+		return b.status()
 	}
 	reply := make(chan error, 1)
 	select {
 	case b.resume <- func(waitCtx context.Context, l *lease) bool {
-		err := l.reacquire(ctx, waitCtx.Done())
+		err := l.acquire(ctx, waitCtx.Done())
 		reply <- err
 		return err == nil
 	}:
@@ -115,7 +117,7 @@ func (b *Background) Resume(ctx context.Context) error {
 
 // Stop cancels the wait and waits for it to end, bounded by ctx. A plain
 // cancellation is successful. It returns other errors, including a write
-// interrupted by Stop or a failed required transcript.
+// interrupted by Stop.
 func (b *Background) Stop(ctx context.Context) error {
 	b.cancel()
 	select {
@@ -142,6 +144,17 @@ func (b *Background) Wait(ctx context.Context) (Result, error) {
 	}
 }
 
+// An idempotent control still needs to distinguish a live wait from
+// a completed one. Only the waiter closes done.
+func (b *Background) status() error {
+	select {
+	case <-b.done:
+		return ErrClosed
+	default:
+		return nil
+	}
+}
+
 func (b *Background) run(ctx context.Context, w *waiter) {
 	normal := false
 	start := time.Now()
@@ -151,7 +164,6 @@ func (b *Background) run(ctx context.Context, w *waiter) {
 			// The panic value may hold device output; the stack does not.
 			b.s.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelError, "expect: background handler panicked",
 				slog.String("stack", string(debug.Stack())))
-			b.s.checkDiagnostic()
 		} else if !normal {
 			b.err = &CallbackError{Kind: CallbackExited}
 		}
@@ -164,7 +176,7 @@ func (b *Background) run(ctx context.Context, w *waiter) {
 			m.waitFailed(ctx, OpBackground, w.o, b.err)
 		}
 		m.l.release()
-		b.err = b.s.completeWait(ctx, OpBackground, b.r, start, b.err)
+		b.s.emitWait(ctx, OpBackground, b.r, start, b.err)
 		b.cancel()
 		close(b.done)
 	}()

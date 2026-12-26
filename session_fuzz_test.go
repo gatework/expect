@@ -23,7 +23,7 @@ func FuzzSessionChunks(f *testing.F) {
 			data, i = append(data, "r1#"...), len(data)
 		}
 		local, remote := net.Pipe()
-		s, err := expect.NewSession(local, expect.WithoutRecording())
+		s, err := expect.NewSession(local)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +53,7 @@ func BenchmarkSession_LargeOutput(b *testing.B) {
 	prompt := expect.MustCompile(`(?m)^[\w.-]+#[ \t]*$`)
 	for b.Loop() {
 		local, remote := net.Pipe()
-		s, err := expect.NewSession(local, expect.WithoutRecording(), expect.WithBufferLimit(64<<20))
+		s, err := expect.NewSession(local, expect.WithBufferLimit(64<<20))
 		if err != nil {
 			b.Fatal(err)
 		}

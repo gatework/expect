@@ -17,7 +17,7 @@ func BenchmarkSession_PollCases(b *testing.B) {
 		b.Run(fmt.Sprintf("cases=%d", count), func(b *testing.B) {
 			conn := newChunkConn([]byte("ready#"))
 			conn.eof = true
-			s, err := expect.NewSession(conn, expect.WithoutRecording())
+			s, err := expect.NewSession(conn)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -36,6 +36,57 @@ func BenchmarkSession_PollCases(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkSession_PollRules reuses a call's rule set over a queued
+// prompt. Only per-wait state needs to be rebuilt for each poll.
+func BenchmarkSession_PollRules(b *testing.B) {
+	conn := newChunkConn([]byte("ready#"))
+	conn.eof = true
+	s, err := expect.NewSession(conn)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	<-s.Done()
+	rules := make([]expect.Case, 32)
+	for i := range rules {
+		rules[i] = lit("question", fmt.Sprintf("question %d", i))
+	}
+	rules[len(rules)-1] = expect.Case{Pattern: expect.Literal("ready#"), NoConsume: true}
+	opt := expect.WithRules(rules...)
+	b.ReportAllocs()
+	for b.Loop() {
+		r, err := s.Poll(b.Context(), nil, opt)
+		if err != nil || r.RuleIndex != len(rules)-1 {
+			b.Fatalf("Poll returned rule %d, %v", r.RuleIndex, err)
+		}
+	}
+}
+
+// BenchmarkSession_PollOutput collects a queued 128 KiB response,
+// including the cost of a new session and the returning match.
+func BenchmarkSession_PollOutput(b *testing.B) {
+	body := []byte(strings.Repeat("x", (128<<10)-1) + "#")
+	cases := []expect.Case{lit("prompt", "#")}
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for b.Loop() {
+		conn := newChunkConn(body)
+		conn.eof = true
+		s, err := expect.NewSession(conn)
+		if err != nil {
+			b.Fatal(err)
+		}
+		<-s.Done()
+		r, err := s.Poll(b.Context(), cases, expect.WithOutput())
+		if closeErr := s.Close(); closeErr != nil {
+			b.Fatal(closeErr)
+		}
+		if err != nil || len(r.Output) != len(body) || r.Match != "#" {
+			b.Fatalf("collected %d bytes, err %v", len(r.Output), err)
+		}
 	}
 }
 
@@ -82,7 +133,7 @@ func BenchmarkSession_PreviewBatch(b *testing.B) {
 	body := []byte(strings.Repeat("abc!", 4096))
 	conn := newChunkConn(body)
 	conn.eof = true
-	s, err := expect.NewSession(conn, expect.WithoutRecording())
+	s, err := expect.NewSession(conn)
 	if err != nil {
 		b.Fatal(err)
 	}

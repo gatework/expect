@@ -13,9 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
-	"golang.org/x/term"
 
 	"github.com/gatework/expect"
 )
@@ -49,25 +47,17 @@ func Start(ctx context.Context, program string, args []string, opts ...Option) (
 	}
 	cmd := exec.Command(program, args...) //nolint:noctx // cancellation hangs up the process group below
 	cmd.Dir, cmd.Env = o.dir, o.env
-	f, err := pty.StartWithAttrs(cmd, &pty.Winsize{Rows: uint16(o.rows), Cols: uint16(o.cols)}, &syscall.SysProcAttr{Setsid: true, Setctty: true})
+	c, err := newConsole(o)
 	if err != nil {
-		return nil, fmt.Errorf("spawn: start %s: %w", program, err)
+		return nil, err
 	}
-	p := &Process{cmd: cmd, pty: f}
-	if o.raw {
-		if _, err := term.MakeRaw(int(f.Fd())); err != nil {
-			return nil, errors.Join(fmt.Errorf("spawn: raw mode: %w", err), p.abort())
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, c.Close())
 	}
-	master, err := pollableMaster(f)
-	if err != nil {
-		return nil, errors.Join(err, p.abort())
+	if err := c.Start(cmd); err != nil {
+		return nil, errors.Join(err, c.Close())
 	}
-	p.pty = master
-	p.s, err = expect.NewSession(&terminal{File: master}, o.sessionOptions()...)
-	if err != nil {
-		return nil, errors.Join(err, p.abort())
-	}
+	p := &Process{cmd: cmd, pty: c.master, s: c.s}
 	p.stop = context.AfterFunc(ctx, p.hangup)
 	return p, nil
 }
@@ -128,12 +118,6 @@ func (p *Process) hangup() {
 	p.kill = time.AfterFunc(hangupGrace, func() { _ = p.cmd.Process.Kill() })
 }
 
-func (p *Process) abort() error {
-	_ = p.cmd.Process.Kill()
-	_ = p.cmd.Wait()
-	return p.pty.Close()
-}
-
 func exitStatus(ps *os.ProcessState) ExitStatus {
 	if ps == nil {
 		return ExitStatus{Code: -1}
@@ -167,14 +151,25 @@ func (t *terminal) SetSize(rows, cols int) error {
 	if rows <= 0 || cols <= 0 || rows > 0xffff || cols > 0xffff {
 		return &expect.ConfigError{Option: "size", Reason: "out of range"}
 	}
-	return pty.Setsize(t.File, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+	return t.control(func(fd int) error {
+		return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, &unix.Winsize{Row: uint16(rows), Col: uint16(cols)})
+	})
 }
 
-func (t *terminal) SetEcho(enabled bool) error { return setEcho(int(t.Fd()), enabled) }
+func (t *terminal) SetEcho(enabled bool) error {
+	return t.control(func(fd int) error { return setEcho(fd, enabled) })
+}
 
-// Break asserts a line break for d (at least the system default).
-func (t *terminal) Break(ctx context.Context, d time.Duration) error {
-	return sendBreak(ctx, int(t.Fd()), d)
+// control pins the master for the ioctl while Close may run concurrently.
+func (t *terminal) control(op func(int) error) error {
+	conn, err := t.SyscallConn()
+	if err != nil {
+		return err
+	}
+	if e := conn.Control(func(fd uintptr) { err = op(int(fd)) }); e != nil {
+		return e
+	}
+	return err
 }
 
 // pollableMaster replaces the original master with a nonblocking File so

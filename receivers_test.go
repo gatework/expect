@@ -32,6 +32,48 @@ func (b *syncBuffer) String() string {
 	return b.b.String()
 }
 
+func TestReceivers_CloseDuringAdmission(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"group", "relay"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				a, _ := pipe(t)
+				b, _ := pipe(t)
+				c, peer := pipe(t, expect.WithKeepalive(time.Minute))
+				peer.hear("\n") // c holds the lease until the quiet interval expires
+				g, err := expect.NewGroup(a, b, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error, 1)
+				go func() {
+					if name == "relay" {
+						done <- expect.Relay(t.Context(), []expect.Route{{Source: a}, {Source: b}, {Source: c}})
+						return
+					}
+					_, _, err := g.Expect(t.Context(), nil)
+					done <- err
+				}()
+				synctest.Wait()
+				if _, err := b.Poll(t.Context(), nil); !errors.Is(err, expect.ErrBusy) {
+					t.Fatalf("second member was not acquired: %v", err)
+				}
+				start := time.Now()
+				if err := a.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; !errors.Is(err, expect.ErrClosed) || time.Since(start) != 0 {
+					t.Fatalf("returned %v after %v", err, time.Since(start))
+				}
+				if _, err := b.Poll(t.Context(), nil); !errors.Is(err, expect.ErrTimeout) {
+					t.Fatalf("second member was not released: %v", err)
+				}
+			})
+		})
+	}
+}
+
 func TestForwardingReceivers_IdleTimeout(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

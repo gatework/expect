@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 )
 
 func TestBackground_PauseBetweenContinuingMatches(t *testing.T) {
@@ -308,17 +307,30 @@ func TestBackground_StopDuringReply(t *testing.T) {
 	}
 }
 
-func TestBackground_StopDuringRecordingFailure(t *testing.T) {
+func TestBackground_ControlsAfterStop(t *testing.T) {
 	t.Parallel()
-	sink := &recordFailureSink{err: errors.New("recording unavailable")}
-	s, _ := pipe(t, expect.WithRecorder(requiredRecorder(t, record.FormatJSONL, sink)))
-	b, err := s.StartBackground(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sink.fail.Store(true)
-	err = b.Stop(t.Context())
-	if !errors.Is(err, sink.err) || !errors.Is(err, context.Canceled) {
-		t.Fatalf("Stop returned %v, session error = %v", err, s.Err())
+	for _, initial := range []string{"active", "paused"} {
+		t.Run(initial, func(t *testing.T) {
+			t.Parallel()
+			s, _ := pipe(t)
+			b, err := s.StartBackground(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if initial == "paused" {
+				if err := b.Pause(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.Stop(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Resume(t.Context()); !errors.Is(err, expect.ErrClosed) {
+				t.Errorf("Resume after Stop = %v", err)
+			}
+			if err := b.Pause(t.Context()); !errors.Is(err, expect.ErrClosed) {
+				t.Errorf("Pause after Stop = %v", err)
+			}
+		})
 	}
 }

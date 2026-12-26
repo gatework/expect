@@ -15,11 +15,11 @@ const (
 	ioctlSetTermios = unix.TIOCSETA
 )
 
-// sendBreak holds the line in break state for d.
-func sendBreak(ctx context.Context, fd int, d time.Duration) error {
-	if err := unix.IoctlSetInt(fd, unix.TIOCSBRK, 0); err != nil {
+// Break holds the line in break state for d.
+func (t *terminal) Break(ctx context.Context, d time.Duration) error {
+	if err := t.control(func(fd int) error { return unix.IoctlSetInt(fd, unix.TIOCSBRK, 0) }); err != nil {
 		return err
 	}
 	err := sleep(ctx, d)
-	return errors.Join(err, unix.IoctlSetInt(fd, unix.TIOCCBRK, 0))
+	return errors.Join(err, t.control(func(fd int) error { return unix.IoctlSetInt(fd, unix.TIOCCBRK, 0) }))
 }

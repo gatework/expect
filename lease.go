@@ -1,6 +1,9 @@
 package expect
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // lease is the exclusive right to consume a session's input. Every
 // receiver holds one while it runs; the receive state of the session
@@ -8,24 +11,21 @@ import "context"
 type lease struct {
 	s    *Session
 	wake chan struct{}
-	held bool
 	// keepaliveDone is set only for a keepalive lease and closed on release.
 	keepaliveDone chan struct{}
-	draining      bool // discard only input arriving after a keepalive send
 	discarded     int
-	// raw selects the original bytes for Interact and Relay.
-	raw bool
+	held          bool
+	draining      bool // discard only input arriving after a keepalive send
+	raw           bool // original bytes for Interact and Relay
+	// wrapHandler gives InteractTerminal callbacks the operator terminal,
+	// including callbacks selected by a session rule.
+	wrapHandler func(Handler) Handler
 }
 
-// acquire takes the receive slot. Input arrival signals wake; nil makes a
-// private channel. A Group passes one channel shared by its members.
-func (s *Session) acquire(ctx context.Context, wake chan struct{}) (*lease, error) {
-	return s.acquireInput(ctx, wake, false)
-}
-
-func (s *Session) acquireInput(ctx context.Context, wake chan struct{}, raw bool) (*lease, error) {
-	l := &lease{s: s, wake: wake, raw: raw}
-	if err := l.reacquire(ctx, nil); err != nil {
+// acquire takes the receive slot for a single text receiver.
+func (s *Session) acquire(ctx context.Context) (*lease, error) {
+	l := &lease{s: s}
+	if err := l.acquire(ctx, nil); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -55,9 +55,11 @@ func (l *lease) tryClaim() admission {
 	}
 }
 
-// reacquire takes the receive slot, waiting only for a keepalive lease.
-// During Resume the background wait can end before the caller's ctx.
-func (l *lease) reacquire(ctx context.Context, waitDone <-chan struct{}) error {
+// acquire waits only for a keepalive lease. A background Resume also
+// observes the end of the wait. Group and Relay depend on every session
+// they have already acquired.
+func (l *lease) acquire(ctx context.Context, waitDone <-chan struct{}, held ...*Session) error {
+	var closed <-chan struct{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return l.s.closedErr(err)
@@ -65,17 +67,31 @@ func (l *lease) reacquire(ctx context.Context, waitDone <-chan struct{}) error {
 		select {
 		case <-waitDone:
 			return ErrClosed
+		case <-closed:
+			return ErrClosed
 		default:
 		}
 		a := l.tryClaim()
 		if a.retry == nil {
 			return a.err
 		}
+		// Only a blocked acquisition needs to watch earlier sessions.
+		if len(held) > 0 && closed == nil {
+			done := make(chan struct{})
+			closed = done
+			notify := sync.OnceFunc(func() { close(done) })
+			for _, s := range held {
+				stop := s.onClose(notify)
+				defer stop()
+			}
+		}
 		select {
 		case <-a.retry:
 		case <-ctx.Done():
 			return l.s.closedErr(ctx.Err())
 		case <-waitDone:
+			return ErrClosed
+		case <-closed:
 			return ErrClosed
 		case <-l.s.done:
 			return ErrClosed
@@ -154,7 +170,10 @@ func (l *lease) pull() bool {
 	return true
 }
 
-func (l *lease) overLimit() bool { return l.s.pending.Len() > l.s.o.bufferLimit }
+// Draining bypasses pending input. Its limit still applies to the next receiver.
+func (l *lease) overLimit() bool {
+	return !l.draining && l.s.pending.Len() > l.s.o.bufferLimit
+}
 
 // consume drops the first n pending bytes from the lease's view.
 func (l *lease) consume(n int) {

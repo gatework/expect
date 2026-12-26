@@ -64,7 +64,7 @@ func TestWaitFailed_Diagnostics(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var logs logSink
 			local, remote := net.Pipe()
-			s, err := expect.NewSession(local, expect.WithoutRecording(), expect.WithLogger(slog.New(&logs)), expect.WithMatchTrace(trace))
+			s, err := expect.NewSession(local, expect.WithLogger(slog.New(&logs)), expect.WithMatchTrace(trace))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -117,7 +117,7 @@ func TestMatchTrace_Scan(t *testing.T) {
 	var logs logSink
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close() })
-	s, err := expect.NewSession(local, expect.WithoutRecording(), expect.WithLogger(slog.New(&logs)), expect.WithMatchTrace(20))
+	s, err := expect.NewSession(local, expect.WithLogger(slog.New(&logs)), expect.WithMatchTrace(20))
 	if err != nil {
 		t.Fatal(err)
 	}

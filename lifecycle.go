@@ -150,10 +150,9 @@ func (s *Session) joinPump(ctx context.Context) {
 	<-s.pumpDone
 }
 
-// logOpened and logClosed bracket a session in the log at Info, so one
-// session's story can be told from two lines and its transcript.
+// logOpened and logClosed bracket a session in the log.
 func (s *Session) logOpened(ctx context.Context) {
-	attrs := []slog.Attr{slog.Any("transcript", s.tr.Paths())}
+	var attrs []slog.Attr
 	if s.o.charset != nil {
 		attrs = append(attrs, slog.Bool("charset", true))
 	}
@@ -175,15 +174,13 @@ func (s *Session) logClosed(ctx context.Context, closeErr error) {
 		slog.String("cause", string(classify(cause))),
 		slog.Int64("bytes_in", st.Received), slog.Int64("bytes_out", st.Sent),
 		slog.Int64("waits", st.Waits), slog.Int64("failures", st.Failures),
-		slog.String("close_err", string(classify(closeErr))),
-		slog.Any("transcript", s.tr.Paths()))
+		slog.String("close_err", string(classify(closeErr))))
 }
 
 // keepalive sends the line ending whenever the session has been idle for
 // interval and no receiver holds its input, so a device's exec-timeout
 // does not drop a pooled session. It takes the input for the exchange and
-// discards only what the peer sent after the keepalive, keeping input a
-// caller has yet to read.
+// optionally drains input queued after write admission.
 // ctx is the session scope, which ends at Close.
 func (s *Session) keepalive(ctx context.Context, interval time.Duration) {
 	defer close(s.life.keepaliveDone)
@@ -222,7 +219,13 @@ func (s *Session) keepaliveOnce(ctx context.Context, l *lease) {
 	if l.overLimit() || l.ended() {
 		return
 	}
-	if n, err := s.sendLocked(ctx, []byte(s.o.lineEnding), sendOptions{}); err != nil || n == 0 {
+	// Input can arrive while encoding, notifying a tap or setting the deadline.
+	// Only bytes queued after write admission belong to the drain.
+	send := sendOptions{beforeWrite: func() { l.pull() }}
+	if n, err := s.sendLocked(ctx, []byte(s.o.lineEnding), send); err != nil || n == 0 {
+		return
+	}
+	if s.o.keepReplies {
 		return
 	}
 	// Drop new chunks straight from the inbox. A large reply must not
@@ -234,5 +237,4 @@ func (s *Session) keepaliveOnce(ctx context.Context, l *lease) {
 	w := newWaiter(o, l.wake, m)
 	_, _, _ = w.run(ctx)
 	s.log.LogAttrs(ctx, slog.LevelDebug, "expect: keepalive", slog.Int("discarded", l.discarded))
-	s.checkDiagnostic()
 }

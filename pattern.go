@@ -68,7 +68,10 @@ func Compile(expr string) (Pattern, error) {
 		}
 		return Pattern{}, fmt.Errorf("%w: %w", ErrInvalidPattern, err)
 	}
-	return FromRegexp(re)
+	if re.MatchString("") {
+		return Pattern{}, ErrEmptyMatch
+	}
+	return Pattern{kind: patternRegexp, re: re, m: scan.LeftmostFirst(re)}, nil
 }
 
 // MustCompile is like Compile but panics on error. It is for patterns
@@ -126,7 +129,7 @@ func FullBuffer() Pattern { return Pattern{kind: patternFullBuffer} }
 // Fold returns a case-insensitive copy of a text pattern. A folded regular
 // expression uses leftmost-first matching.
 func (p Pattern) Fold() Pattern {
-	if !p.isText() {
+	if p.fold || p.err != nil || !p.isText() {
 		return p
 	}
 	q := p
@@ -140,7 +143,7 @@ func (p Pattern) Fold() Pattern {
 			return Pattern{kind: patternRegexp, err: fmt.Errorf("%w: fold", ErrInvalidPattern)}
 		}
 		q.re = re
-		q.m = scan.Regexp(re)
+		q.m = scan.LeftmostFirst(re)
 		return q
 	}
 	return q.build()

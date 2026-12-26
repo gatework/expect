@@ -1,6 +1,5 @@
-// Package expecttest provides test fixtures for code built on expect: a
-// scripted peer that plays a device byte for byte, and a writer that logs
-// to the test. Sessions it creates do not record transcripts.
+// Package expecttest provides a scripted peer that plays a device byte
+// for byte and a writer that logs to the test.
 package expecttest
 
 import (
@@ -42,7 +41,7 @@ func Say(text string) Step { return Step{kind: stepSay, text: text} }
 // test. Use it to prove what was, and was not, sent.
 func Hear(text string) Step { return Step{kind: stepHear, text: text} }
 
-// HearMasked is Hear for recorded text in which secrets were redacted:
+// HearMasked is Hear for text in which secrets were redacted:
 // each expect.Mask matches whatever the session sends up to the text that
 // follows it, or up to a line ending when it ends the text.
 func HearMasked(text string) Step { return Step{kind: stepHearMasked, text: text} }
@@ -68,12 +67,14 @@ type Peer struct {
 // Pipe returns a Session connected to a peer that plays steps. At cleanup
 // the session is closed, and the test fails if the script did not finish,
 // heard something unexpected, or the session sent bytes after the last
-// step. Options apply after expect.WithoutRecording.
+// step.
 func Pipe(tb testing.TB, steps []Step, opts ...expect.SessionOption) (*expect.Session, *Peer) {
 	tb.Helper()
 	local, remote := net.Pipe()
-	s, err := expect.NewSession(local, append([]expect.SessionOption{expect.WithoutRecording()}, opts...)...)
+	s, err := expect.NewSession(local, opts...)
 	if err != nil {
+		_ = local.Close()
+		_ = remote.Close()
 		tb.Fatal(err)
 	}
 	p := &Peer{stop: tb.Context().Done(), conn: remote, steps: slices.Clone(steps)}
@@ -152,7 +153,7 @@ func (p *Peer) step(st Step) error {
 	return errors.New("unknown step")
 }
 
-// hear reports where a replay diverged without logging either payload.
+// hear reports where the script diverged without logging either payload.
 func (p *Peer) hear(text string) error {
 	got := make([]byte, len(text))
 	n, err := io.ReadFull(p.conn, got)

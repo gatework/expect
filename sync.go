@@ -18,7 +18,9 @@ import (
 // pager in late output is answered. The relative timer (WithTimeout, or
 // the session default) bounds a peer that never goes quiet: Drain then
 // fails with ErrTimeout and keeps the input. The end of input also
-// completes it, with the read error (io.EOF at a clean end).
+// completes it, with the read error (io.EOF at a clean end). WithOutput
+// includes the discarded tail. If that tail crosses WithOutputLimit,
+// Drain consumes it and returns ErrOutputLimit with the collected prefix.
 func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchOption) (Result, error) {
 	if quiet <= 0 {
 		return failed(s.id, nil), configError("drain", "quiet must be positive")
@@ -27,7 +29,7 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 	if err != nil {
 		return failed(s.id, nil), err
 	}
-	l, err := s.acquire(ctx, nil)
+	l, err := s.acquire(ctx)
 	if err != nil {
 		return failed(s.id, nil), err
 	}
@@ -39,16 +41,23 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 	w := newWaiter(o, l.wake, newMember(l, nil, o))
 	m, r, err := w.run(ctx)
 	if w.drainQuiet || w.inputEnd {
-		r = m.pending()
-		m.l.consumeAll()
 		if w.drainQuiet {
 			err = nil
 		}
+		// The waiter already saved the unconsumed tail in Before.
+		_, limitErr := m.collectOutput(len(r.Before))
+		l.consumeAll()
+		if limitErr != nil {
+			r = m.pending()
+			err = errors.Join(limitErr, err)
+		}
 	}
-	if err != nil && m != nil {
+	r = m.finish(r)
+	if err != nil {
 		m.waitFailed(ctx, OpDrain, o, err)
 	}
-	return r, s.complete(ctx, Event{Op: OpDrain, Bytes: len(r.Before), Duration: time.Since(start)}, err)
+	s.emit(ctx, Event{Op: OpDrain, Bytes: len(r.Before), Duration: time.Since(start), Err: classify(err)})
+	return r, err
 }
 
 // WithEcho makes Exchange synchronize on the echo of its line before
@@ -109,15 +118,12 @@ func (l *lease) syncEcho(ctx context.Context, p Pattern, stale int, o matchOptio
 	start := time.Now()
 	n, err := l.awaitEcho(ctx, p, o)
 	ev := Event{Op: OpEcho, Bytes: stale + n, Duration: time.Since(start), Err: classify(err)}
-	if failure := s.emit(ctx, ev); failure != nil {
-		return errors.Join(err, failure)
-	}
+	s.emit(ctx, ev)
 	if !errors.Is(err, errEchoMissed) {
 		return err
 	}
 	s.log.LogAttrs(ctx, slog.LevelInfo, "expect: no echo, matching without it",
 		slog.Duration("waited", ev.Duration.Round(time.Millisecond)), slog.Int("pending", len(s.rx)))
-	s.checkDiagnostic()
 	return nil
 }
 

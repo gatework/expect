@@ -1,12 +1,11 @@
 # expect import boundaries (STANDARD.md ARC-1), enforced by archcheck.
-# Bottom up: internal/scan, internal/redact, record → root (expect) →
+# Bottom up: internal/scan, internal/redact, internal/vt → root (expect) →
 # spawn, expecttest → examples.
 declared:
   - .
   - ./internal/scan
   - ./internal/redact
   - ./internal/vt
-  - ./record
   - ./spawn
   - ./expecttest
   - ./examples/dialogue
@@ -18,19 +17,14 @@ rules:
            github.com/gatework/fabric/..., github.com/gatework/wireless/..., github.com/gatework/firemon/...]
     transitive: true
 
-  - name: matching and redaction algorithms are independent of sessions and recording
+  - name: matching and redaction algorithms are independent of sessions
     packages: [./internal/scan, ./internal/redact, ./internal/vt]
-    deny: [., ./record, ./spawn, ./expecttest]
+    deny: [., ./spawn, ./expecttest]
     transitive: true
 
-  - name: recording knows files, not sessions
-    packages: [./record]
-    deny: [., ./internal/scan, ./internal/redact, ./internal/vt, ./spawn, ./expecttest]
-    transitive: true
-
-  - name: the session depends on its algorithms and recording only
+  - name: the session depends on its internal algorithms only
     packages: [.]
-    deny: [./spawn, ./expecttest, ./examples/dialogue]
+    deny: [./spawn, ./expecttest, ./examples/dialogue, github.com/gatework/expect/record]
     transitive: true
 
   - name: process terminals are adapters on top of the session

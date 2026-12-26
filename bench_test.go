@@ -13,7 +13,6 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 )
 
 // chunkConn is an in-memory transport that returns body in 4 KiB reads,
@@ -53,8 +52,9 @@ func benchSession(b *testing.B, body []byte, cases []expect.Case, opts ...expect
 func benchConn(b *testing.B, conn func() *chunkConn, size int, cases []expect.Case, opts ...expect.SessionOption) {
 	b.Helper()
 	b.SetBytes(int64(size))
+	opts = append([]expect.SessionOption{expect.WithBufferLimit(64 << 20)}, opts...)
 	for b.Loop() {
-		s, err := expect.NewSession(conn(), append([]expect.SessionOption{expect.WithoutRecording(), expect.WithBufferLimit(64 << 20)}, opts...)...)
+		s, err := expect.NewSession(conn(), opts...)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -112,7 +112,7 @@ func BenchmarkSession_PagerContinue(b *testing.B) {
 	b.SetBytes(int64(pages * len(page)))
 	for b.Loop() {
 		local, remote := net.Pipe()
-		s, err := expect.NewSession(local, expect.WithoutRecording())
+		s, err := expect.NewSession(local)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -159,7 +159,7 @@ func BenchmarkSession_BufferedMatches(b *testing.B) {
 		hits = 0
 		conn := newChunkConn(body)
 		conn.eof = true
-		s, err := expect.NewSession(conn, expect.WithoutRecording())
+		s, err := expect.NewSession(conn)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -189,7 +189,7 @@ func BenchmarkGroup_ChattyMember(b *testing.B) {
 		var remotes []net.Conn
 		for range 4 {
 			local, remote := net.Pipe()
-			s, err := expect.NewSession(local, expect.WithoutRecording(), expect.WithBufferLimit(64<<20))
+			s, err := expect.NewSession(local, expect.WithBufferLimit(64<<20))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -217,24 +217,16 @@ func BenchmarkGroup_ChattyMember(b *testing.B) {
 	}
 }
 
-// BenchmarkSession_Recording compares the same transport and prompt under each recording policy.
-func BenchmarkSession_Recording(b *testing.B) {
-	prompt := expect.MustCompile(`(?m)^[\w.-]+#[ \t]*$`)
-	for _, mode := range []string{"off", "log_cast", "log_cast_jsonl"} {
-		b.Run(mode, func(b *testing.B) {
-			c := record.DefaultConfig()
-			c.Dir = b.TempDir()
-			c.Enabled = mode != "off"
-			if mode == "log_cast_jsonl" {
-				c.Formats = append(c.Formats, record.FormatJSONL)
-			}
-			r, err := record.New(c)
-			if err != nil {
-				b.Fatal(err)
-			}
-			benchSession(b, configBody, []expect.Case{{Pattern: prompt}}, expect.WithRecorder(r))
-		})
-	}
+type discardTap struct{}
+
+func (discardTap) Received([]byte) error { return nil }
+func (discardTap) Sent([]byte) error     { return nil }
+
+// BenchmarkSession_Tap isolates the cost of forwarding to an application.
+func BenchmarkSession_Tap(b *testing.B) {
+	cases := []expect.Case{{Pattern: expect.MustCompile(`(?m)^[\w.-]+#[ \t]*$`)}}
+	b.Run("default", func(b *testing.B) { benchSession(b, configBody, cases) })
+	b.Run("tap", func(b *testing.B) { benchSession(b, configBody, cases, expect.WithTap(discardTap{})) })
 }
 
 // BenchmarkSession_Streaming drains a burst already in the read-ahead queue.
@@ -246,7 +238,7 @@ func BenchmarkSession_Streaming(b *testing.B) {
 			for b.Loop() {
 				c := newChunkConn(body)
 				c.eof = true
-				s, err := expect.NewSession(c, expect.WithoutRecording(), expect.WithBufferLimit(limit))
+				s, err := expect.NewSession(c, expect.WithBufferLimit(limit))
 				if err != nil {
 					b.Fatal(err)
 				}
