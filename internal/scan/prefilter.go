@@ -126,10 +126,13 @@ func requiredLiteral(t *syntax.Regexp) ([]byte, bool) {
 	var walk func(r *syntax.Regexp)
 	walk = func(r *syntax.Regexp) {
 		switch r.Op { //nolint:exhaustive // only operators whose operand every match contains
-		case syntax.OpCapture, syntax.OpPlus:
+		case syntax.OpCapture:
 			walk(r.Sub[0])
-		case syntax.OpRepeat:
-			if r.Min >= 1 {
+		case syntax.OpPlus, syntax.OpRepeat:
+			// Regexp.String does not identify the original syntax.
+			// A Perl lazy repeat (a+? or a{2}?) can instead be an
+			// optional repeat in a borrowed POSIX expression.
+			if r.Flags&syntax.NonGreedy == 0 && (r.Op == syntax.OpPlus || r.Min >= 1) {
 				walk(r.Sub[0])
 			}
 		case syntax.OpConcat:

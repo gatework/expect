@@ -33,7 +33,7 @@ type Handler func(ctx context.Context, s *Session, r Result) (Action, error)
 
 // Case pairs a pattern with an optional handler (nil means Return).
 type Case struct {
-	// Name labels the case in results, events and transcripts. Operators
+	// Name labels the case in results and events. Operators
 	// read it when reviewing a session ("password", "more", "confirm").
 	Name    string
 	Pattern Pattern

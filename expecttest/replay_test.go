@@ -2,7 +2,6 @@ package expecttest_test
 
 import (
 	"context"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -10,18 +9,50 @@ import (
 
 	"github.com/gatework/expect"
 	"github.com/gatework/expect/expecttest"
-	"github.com/gatework/expect/record"
 )
 
+// scriptTap turns a session's redacted dialogue into an in-memory script.
+// Group consecutive sends so a mask and its delimiter stay in one step.
+type scriptTap struct {
+	steps []expecttest.Step
+	sent  strings.Builder
+}
+
+func (tap *scriptTap) Sent(p []byte) error {
+	tap.sent.Write(p)
+	return nil
+}
+
+func (tap *scriptTap) Received(p []byte) error {
+	tap.flush()
+	tap.steps = append(tap.steps, expecttest.Say(string(p)))
+	return nil
+}
+
+func (tap *scriptTap) flush() {
+	if tap.sent.Len() > 0 {
+		tap.steps = append(tap.steps, expecttest.HearMasked(tap.sent.String()))
+		tap.sent.Reset()
+	}
+}
+
+// replay starts after the original session has closed and flushed its tap.
+func (tap *scriptTap) replay(t *testing.T, opts ...expect.SessionOption) *expect.Session {
+	t.Helper()
+	tap.flush()
+	s, _ := expecttest.Pipe(t, tap.steps, opts...)
+	return s
+}
+
 // automate is the code under test: log in, then read a paged command.
-func automate(ctx context.Context, s *expect.Session) (string, error) {
-	if err := s.Redact("s3cret"); err != nil {
+func automate(ctx context.Context, s *expect.Session, password string) (string, error) {
+	if err := s.Redact(password); err != nil {
 		return "", err
 	}
 	prompt := expect.Case{Name: "prompt", Pattern: expect.Literal("r1#"), Omit: true}
 	if _, err := s.Expect(ctx, []expect.Case{
 		{Name: "user", Pattern: expect.Literal("Username:"), Handler: expect.ReplyLineThenContinue("admin")},
-		{Name: "password", Pattern: expect.Literal("Password:"), Handler: expect.ReplyLineThenContinue("s3cret")},
+		{Name: "password", Pattern: expect.Literal("Password:"), Handler: expect.ReplyLineThenContinue(password)},
 		prompt,
 	}); err != nil {
 		return "", err
@@ -33,47 +64,29 @@ func automate(ctx context.Context, s *expect.Session) (string, error) {
 	return r.Output, err
 }
 
-// TestReplay records automate against a scripted device, then runs it
-// again against the recording alone.
 func TestReplay(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	c := record.DefaultConfig()
-	c.Dir = dir
-	rec, err := record.New(c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var tap scriptTap
 	s, _ := expecttest.Pipe(t, []expecttest.Step{
 		expecttest.Say("Username: "), expecttest.Hear("admin\n"),
 		expecttest.Say("Password: "), expecttest.Hear("s3cret\n"),
 		expecttest.Say("\r\nr1#"), expecttest.Hear("show clock\n"),
 		expecttest.Say("show clock\r\n10:00 --More-- "), expecttest.Hear(" "),
 		expecttest.Say("CST\r\nr1#"),
-	}, expect.WithRecorder(rec))
-	want, err := automate(t.Context(), s)
+	}, expect.WithTap(&tap))
+	want, err := automate(t.Context(), s, "s3cret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cast string
-	for _, p := range s.Transcript() {
-		if strings.HasSuffix(p, ".cast") {
-			cast = p
-		}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
-	_ = s.Close()
-	matches, _ := filepath.Glob(filepath.Join(dir, "*", "*.cast"))
-	if cast == "" || len(matches) != 1 {
-		t.Fatalf("cast %q, files %v", cast, matches)
-	}
-
-	replayed, _ := expecttest.Replay(t, cast)
-	got, err := automate(t.Context(), replayed)
+	got, err := automate(t.Context(), tap.replay(t), "changed")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != want || got != "show clock\r\n10:00CST\r\n" {
-		t.Fatalf("replayed %q, recorded %q", got, want)
+		t.Fatalf("original output length %d, replayed %d", len(want), len(got))
 	}
 }
 
@@ -81,12 +94,7 @@ func TestReplay(t *testing.T) {
 // answer must never appear before the prompt that caused it.
 func TestReplay_InterleavedRedaction(t *testing.T) {
 	t.Parallel()
-	rec, err := record.New(record.Config{
-		Enabled: true, Dir: t.TempDir(), Formats: []record.Format{record.FormatCast},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	var tap scriptTap
 	steps := []expecttest.Step{
 		expecttest.Hear("start\n"), expecttest.Say("Password: "),
 		expecttest.Hear("s3cret\n"), expecttest.Say("\r\npage --More--"),
@@ -111,36 +119,11 @@ func TestReplay_InterleavedRedaction(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s, _ := expecttest.Pipe(t, steps, expect.WithRecorder(rec))
+	s, _ := expecttest.Pipe(t, steps, expect.WithTap(&tap))
 	if err := s.RedactPattern(regexp.MustCompile(`^(s3cret)$`)); err != nil {
 		t.Fatal(err)
 	}
 	run(t, s, "s3cret")
-	replayed, _ := expecttest.Replay(t, s.Transcript()[0])
-	// The recording must accept a different password in the masked turn.
-	run(t, replayed, "changed")
-}
-
-func TestReplaySteps(t *testing.T) {
-	t.Parallel()
-	c := &record.Cast{Frames: []record.Frame{
-		{At: 0, Kind: record.FrameOutput, Data: "Password: "},
-		{At: 1e9, Kind: record.FrameInput, Data: "******"},
-		{At: 1e9, Kind: record.FrameInput, Data: "\n"},
-		{At: 2e9, Kind: record.FrameMarker, Data: "note"},
-		{At: 3e9, Kind: record.FrameOutput, Data: "r1#"},
-	}}
-	got := expecttest.ReplaySteps(c, 0.5)
-	want := []expecttest.Step{
-		expecttest.Say("Password: "), expecttest.HearMasked("******\n"),
-		expecttest.Pause(1e9), expecttest.Say("r1#"),
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d steps, want %d", len(got), len(want))
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("step %d: %+v, want %+v", i, got[i], want[i])
-		}
-	}
+	// The script must accept a different password in the masked turn.
+	run(t, tap.replay(t), "changed")
 }

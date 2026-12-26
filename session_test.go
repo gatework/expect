@@ -18,7 +18,6 @@ import (
 	"golang.org/x/text/encoding"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -32,7 +31,7 @@ type peer struct {
 func pipe(tb testing.TB, opts ...expect.SessionOption) (*expect.Session, *peer) {
 	tb.Helper()
 	local, remote := net.Pipe()
-	s, err := expect.NewSession(local, append([]expect.SessionOption{expect.WithoutRecording()}, opts...)...)
+	s, err := expect.NewSession(local, opts...)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -116,25 +115,115 @@ func TestSession_SetRules(t *testing.T) {
 	}
 }
 
-func TestSession_CloseInterruptsExpect(t *testing.T) {
+func TestSession_RuleSnapshots(t *testing.T) {
+	t.Parallel()
+	// Reuse the same scratch slice to build three independent options.
+	cases := []expect.Case{lit("before", "!")}
+	before := expect.WithBefore(cases...)
+	cases[0] = lit("after", "#")
+	after := expect.WithAfter(cases...)
+	cases[0] = lit("call", "?")
+	call := expect.WithRules(cases...)
+	clear(cases)
+
+	for range 2 {
+		s, p := pipe(t, before, after)
+		p.say("!?#")
+		for _, want := range []expect.RuleScope{expect.ScopeBefore, expect.ScopeCall, expect.ScopeAfter} {
+			r, err := s.Expect(t.Context(), nil, call)
+			if err != nil || r.Scope != want || r.Before != "" {
+				t.Fatalf("got %v, %v, want %s", r, err, want)
+			}
+		}
+	}
+}
+
+func TestWithObserver_Snapshot(t *testing.T) {
+	t.Parallel()
+	opened := false
+	observers := []expect.Observer{func(ev expect.Event) {
+		if ev.Op == expect.OpOpen {
+			opened = true
+		}
+	}}
+	opt := expect.WithObserver(observers...)
+	clear(observers)
+	pipe(t, opt)
+	if !opened {
+		t.Fatal("original observer missed the open event")
+	}
+}
+
+func TestSession_SetRulesResetsLimit(t *testing.T) {
+	t.Parallel()
+	s, p := pipe(t)
+	rules := []expect.Case{lit("once", "!")}
+	rules[0].Handler = func(_ context.Context, s *expect.Session, _ expect.Result) (expect.Action, error) {
+		before, after := s.Rules()
+		err := s.SetRules(before, after)
+		clear(before)
+		return expect.Continue, err
+	}
+	if err := s.SetRules(rules, nil); err != nil {
+		t.Fatal(err)
+	}
+	clear(rules)
+	p.say("!!#")
+	r, err := s.Expect(t.Context(), []expect.Case{lit("end", "#")})
+	if err != nil || r.Before != "" || r.Match != "#" {
+		t.Fatalf("reinstalling the rule returned %v, %v", r, err)
+	}
+}
+
+func TestSession_ConcurrentRules(t *testing.T) {
 	t.Parallel()
 	s, _ := pipe(t)
-	errc := make(chan error, 1)
-	go func() {
-		_, err := s.Expect(context.Background(), []expect.Case{lit("prompt", "#")}, expect.WithTimeout(0))
-		errc <- err
-	}()
-	time.Sleep(10 * time.Millisecond)
-	first := s.Close()
-	if err := <-errc; !errors.Is(err, expect.ErrClosed) {
-		t.Fatalf("Expect after Close: %v", err)
+	var wg sync.WaitGroup
+	for _, name := range []string{"one", "two"} {
+		wg.Go(func() {
+			rules := []expect.Case{lit(name, "!")}
+			for range 100 {
+				if err := s.SetRules(rules, rules); err != nil {
+					t.Error(err)
+					return
+				}
+				before, after := s.Rules()
+				if len(before) != 1 || len(after) != 1 || before[0].Name != after[0].Name {
+					t.Errorf("inconsistent rules %v, %v", before, after)
+					return
+				}
+				clear(before)
+				clear(after)
+			}
+		})
 	}
-	if second := s.Close(); !errors.Is(second, first) {
-		t.Fatalf("Close not idempotent: %v then %v", first, second)
-	}
-	if _, err := s.Send(t.Context(), "x"); !errors.Is(err, expect.ErrClosed) {
-		t.Fatalf("Send after Close: %v", err)
-	}
+	wg.Wait()
+}
+
+func TestSession_CloseInterruptsExpect(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := pipe(t)
+		errc := make(chan error, 1)
+		go func() {
+			_, err := s.Expect(t.Context(), []expect.Case{lit("prompt", "#")}, expect.WithTimeout(0))
+			errc <- err
+		}()
+		synctest.Wait()
+		if _, err := s.Poll(t.Context(), nil); !errors.Is(err, expect.ErrBusy) {
+			t.Fatalf("Expect did not take the receive slot: %v", err)
+		}
+		first := s.Close()
+		if err := <-errc; !errors.Is(err, expect.ErrClosed) {
+			t.Fatalf("Expect after Close: %v", err)
+		}
+		if second := s.Close(); !errors.Is(second, first) {
+			t.Fatalf("Close not idempotent: %v then %v", first, second)
+		}
+		if _, err := s.Send(t.Context(), "x"); !errors.Is(err, expect.ErrClosed) {
+			t.Fatalf("Send after Close: %v", err)
+		}
+	})
 }
 
 func TestSession_WriteErrorRetires(t *testing.T) {
@@ -203,14 +292,25 @@ func TestNewSession_Validates(t *testing.T) {
 	}
 }
 
-func TestSession_TranscriptRedacted(t *testing.T) {
+// memoryTap is read only after Close has flushed both directions.
+type memoryTap struct {
+	received, sent strings.Builder
+}
+
+func (m *memoryTap) Received(p []byte) error {
+	_, err := m.received.Write(p)
+	return err
+}
+
+func (m *memoryTap) Sent(p []byte) error {
+	_, err := m.sent.Write(p)
+	return err
+}
+
+func TestSession_TapRedacted(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	rec, err := record.New(record.Config{Enabled: true, Dir: dir, Formats: []record.Format{record.FormatLog, record.FormatJSONL}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, p := pipe(t, expect.WithRecorder(rec), expect.WithLabel("10.0.0.1"), expect.WithLineEnding("\r"))
+	var tap memoryTap
+	s, p := pipe(t, expect.WithTap(&tap), expect.WithLineEnding("\r"))
 	if err := s.Redact("s3cret"); err != nil {
 		t.Fatal(err)
 	}
@@ -222,63 +322,59 @@ func TestSession_TranscriptRedacted(t *testing.T) {
 		p.hear("s3cret\r")
 		_, _ = p.conn.Write([]byte("\r\nsnmp-agent community public\r\nrouter#"))
 	}()
-	if _, err := s.Expect(t.Context(), []expect.Case{
+	result, err := s.Expect(t.Context(), []expect.Case{
 		{Name: "password", Pattern: expect.Literal("Password:"), Handler: expect.Then(expect.ReplyLine("s3cret"))},
 		lit("prompt", "router#"),
-	}, expect.WithTimeout(time.Second)); err != nil {
+	}, expect.WithTimeout(time.Second))
+	if err != nil {
 		t.Fatal(err)
 	}
-	paths := s.Transcript()
+	if result.Before != "\r\nsnmp-agent community public\r\n" {
+		t.Error("tap changed raw match input")
+	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var all strings.Builder
-	for _, path := range paths {
-		if filepath.Dir(filepath.Dir(path)) != dir {
-			t.Fatalf("transcript %s outside %s", path, dir)
-		}
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		all.Write(b)
+	if got, want := tap.sent.String(), expect.Mask+"\r"; got != want {
+		t.Error("tap did not mask the sent password or preserve the line ending")
 	}
-	text := all.String()
-	for _, leak := range []string{"s3cret", "public"} {
-		if strings.Contains(text, leak) {
-			t.Fatalf("transcript leaks %q:\n%s", leak, text)
-		}
-	}
-	for _, want := range []string{">> ******", "community ******", `"case":"password"`, `"op":"close"`} {
-		if !strings.Contains(text, want) {
-			t.Errorf("transcript lacks %q:\n%s", want, text)
-		}
+	if got, want := tap.received.String(), "Password:\r\nsnmp-agent community "+expect.Mask+"\r\nrouter#"; got != want {
+		t.Error("tap did not mask the received community or preserve the surrounding text")
 	}
 }
 
-func TestNewSession_RecordsByDefault(t *testing.T) {
+func TestNewSession_IgnoresRecordingEnvironment(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("EXPECT_RECORD_DIR", "")
-	t.Setenv("EXPECT_RECORD", "")
-	local, remote := net.Pipe()
-	defer remote.Close()
-	s, err := expect.NewSession(local, expect.WithLabel("sw1"))
-	if err != nil {
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("EXPECT_RECORD_DIR", home)
+	t.Setenv("EXPECT_RECORD", "on")
+	t.Setenv("EXPECT_RECORD_MAX_AGE", "1h")
+	const day = "2000-01-01"
+	if err := os.Mkdir(filepath.Join(home, day), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	paths := s.Transcript()
-	_ = s.Close()
-	if len(paths) != 2 || !strings.HasPrefix(paths[0], filepath.Join(home, ".local", "share", "gatework", "expect")) {
-		t.Fatalf("default transcript %v", paths)
-	}
-	t.Setenv("EXPECT_RECORD", "off")
-	s, err = expect.NewSession(local)
-	if err != nil {
+	old := filepath.Join(home, day, "sw1_123456_abcdef.log")
+	if err := os.WriteFile(old, []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	if len(s.Transcript()) != 0 {
-		t.Fatalf("EXPECT_RECORD=off still records %v", s.Transcript())
+	// Neither a valid legacy configuration nor an invalid one should affect a session.
+	for _, formats := range []string{"log,cast", "unknown"} {
+		t.Setenv("EXPECT_RECORD_FORMATS", formats)
+		s, p := pipe(t)
+		p.say("ready#")
+		if _, err := s.Expect(t.Context(), []expect.Case{lit("prompt", "ready#")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil || len(entries) != 1 || entries[0].Name() != day {
+		t.Fatalf("unexpected home directory contents %v, err %v", entries, err)
+	}
+	if data, err := os.ReadFile(old); err != nil || string(data) != "existing" {
+		t.Fatalf("existing file changed or removed, err %v", err)
 	}
 }

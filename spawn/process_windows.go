@@ -50,14 +50,22 @@ func Start(ctx context.Context, program string, args []string, opts ...Option) (
 		return nil, err
 	}
 	p := &Process{pc: c.pc}
-	if err := p.create(program, args, o); err != nil {
+	thread, err := p.createSuspended(program, args, o)
+	if err != nil {
 		return nil, errors.Join(err, c.close())
 	}
+	defer windows.CloseHandle(thread)
 	_ = windows.CloseHandle(c.inRead)
 	_ = windows.CloseHandle(c.outWrite)
 	stream := &console{r: os.NewFile(uintptr(c.outRead), "conout"), w: os.NewFile(uintptr(c.inWrite), "conin"), p: p}
-	if p.s, err = expect.NewSession(stream, o.sessionOptions()...); err != nil {
+	if p.s, err = expect.NewSession(stream, o.session...); err != nil {
 		return nil, errors.Join(err, p.terminate(), stream.Close(), p.closeHandles())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, p.terminate(), p.s.Close(), p.closeHandles())
+	}
+	if _, err := windows.ResumeThread(thread); err != nil {
+		return nil, errors.Join(fmt.Errorf("spawn: resume: %w", err), p.terminate(), p.s.Close(), p.closeHandles())
 	}
 	p.stop = context.AfterFunc(ctx, func() { _ = p.terminate() })
 	return p, nil
@@ -117,49 +125,46 @@ func (p *Process) closeHandles() error {
 // String identifies the process.
 func (p *Process) String() string { return fmt.Sprintf("spawn.Process(%d)", p.pid) }
 
-func (p *Process) create(program string, args []string, o options) error {
+// createSuspended returns a thread handle owned by Start. User code must
+// wait until the job is attached and the session is ready.
+func (p *Process) createSuspended(program string, args []string, o options) (windows.Handle, error) {
 	attrs, err := windows.NewProcThreadAttributeList(1)
 	if err != nil {
-		return fmt.Errorf("spawn: attributes: %w", err)
+		return 0, fmt.Errorf("spawn: attributes: %w", err)
 	}
 	defer attrs.Delete()
 	// The attribute value is the HPCON itself, not a pointer to it.
 	hpc := *(*unsafe.Pointer)(unsafe.Pointer(&p.pc))
 	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, unsafe.Sizeof(p.pc)); err != nil {
-		return fmt.Errorf("spawn: attributes: %w", err)
+		return 0, fmt.Errorf("spawn: attributes: %w", err)
 	}
 	si := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
 	si.Cb = uint32(unsafe.Sizeof(si))
 	cmdline, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{program}, args...)))
 	if err != nil {
-		return fmt.Errorf("spawn: command line: %w", err)
+		return 0, fmt.Errorf("spawn: command line: %w", err)
 	}
 	var dir *uint16
 	if o.dir != "" {
 		if dir, err = windows.UTF16PtrFromString(o.dir); err != nil {
-			return fmt.Errorf("spawn: dir: %w", err)
+			return 0, fmt.Errorf("spawn: dir: %w", err)
 		}
 	}
 	env, err := environmentBlock(o.env)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var pi windows.ProcessInformation
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED)
 	if err := windows.CreateProcess(nil, cmdline, nil, nil, false, flags, unsafe.SliceData(env), dir, &si.StartupInfo, &pi); err != nil {
-		return fmt.Errorf("spawn: start %s: %w", program, err)
+		return 0, fmt.Errorf("spawn: start %s: %w", program, err)
 	}
-	defer windows.CloseHandle(pi.Thread)
 	p.proc, p.pid = pi.Process, int(pi.ProcessId)
 	if p.job, err = killOnCloseJob(pi.Process); err != nil {
-		_ = windows.TerminateProcess(pi.Process, 1)
-		_ = windows.CloseHandle(pi.Process)
-		return err
+		return 0, errors.Join(err, windows.TerminateProcess(pi.Process, 1),
+			windows.CloseHandle(pi.Thread), windows.CloseHandle(pi.Process))
 	}
-	if _, err := windows.ResumeThread(pi.Thread); err != nil {
-		return errors.Join(fmt.Errorf("spawn: resume: %w", err), p.terminate(), p.closeHandles())
-	}
-	return nil
+	return pi.Thread, nil
 }
 
 func (p *Process) terminate() error {
@@ -244,8 +249,9 @@ func (c *conPTY) close() error {
 	return c.closePipes()
 }
 
-// console is the Session transport: the pseudo console's pipes. Close
-// closes the pseudo console first so that its output pipe reaches EOF.
+// console owns the host ends of the pseudo console's pipes. The session
+// may stop reading on backpressure, so disconnect the pipes before asking
+// the console host to shut down and flush its last output.
 type console struct {
 	r, w *os.File
 	p    *Process
@@ -258,8 +264,12 @@ func (c *console) Write(b []byte) (int, error) { return c.w.Write(b) }
 
 func (c *console) Close() error {
 	c.once.Do(func() {
-		windows.ClosePseudoConsole(c.p.pc)
-		c.err = errors.Join(c.w.Close(), c.r.Close())
+		c.err = errors.Join(c.r.Close(), c.w.Close())
+		c.p.closeMu.Lock()
+		pc := c.p.pc
+		c.p.pc = 0
+		c.p.closeMu.Unlock()
+		windows.ClosePseudoConsole(pc)
 	})
 	return c.err
 }
@@ -269,6 +279,11 @@ type conTerminal struct{ p *Process }
 func (t conTerminal) SetSize(rows, cols int) error {
 	if rows <= 0 || cols <= 0 || rows > 0x7fff || cols > 0x7fff {
 		return &expect.ConfigError{Option: "size", Reason: "out of range"}
+	}
+	t.p.closeMu.Lock()
+	defer t.p.closeMu.Unlock()
+	if t.p.pc == 0 {
+		return expect.ErrClosed
 	}
 	return windows.ResizePseudoConsole(t.p.pc, windows.Coord{X: int16(cols), Y: int16(rows)})
 }

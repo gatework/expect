@@ -25,7 +25,8 @@ func (s *Session) Expect(ctx context.Context, cases []Case, opts ...MatchOption)
 
 // Poll matches the pending input and the input already queued when
 // scanning starts. Handlers may Continue over this snapshot. Without
-// a match it returns ErrTimeout, or the Timeout or Default case.
+// a match it dispatches Timeout or Default at most once. If that handler
+// continues and the snapshot still has no match, Poll returns ErrTimeout.
 func (s *Session) Poll(ctx context.Context, cases []Case, opts ...MatchOption) (Result, error) {
 	return s.receiveCases(ctx, OpPoll, cases, opts)
 }
@@ -35,7 +36,7 @@ func (s *Session) receiveCases(ctx context.Context, op Operation, cases []Case, 
 	if err != nil {
 		return failed(s.id, nil), err
 	}
-	l, err := s.acquire(ctx, nil)
+	l, err := s.acquire(ctx)
 	if err != nil {
 		return failed(s.id, nil), err
 	}
@@ -59,7 +60,7 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	if err != nil {
 		return failed(s.id, nil), err
 	}
-	l, err := s.acquire(ctx, nil)
+	l, err := s.acquire(ctx)
 	if err != nil {
 		return failed(s.id, nil), err
 	}
@@ -108,7 +109,8 @@ func (l *lease) wait(ctx context.Context, op Operation, cases []Case, o matchOpt
 	if err != nil && !(w.noWait && errors.Is(err, ErrTimeout)) {
 		m.waitFailed(ctx, op, o, err)
 	}
-	return r, l.s.completeWait(ctx, op, r, start, err)
+	l.s.emitWait(ctx, op, r, start, err)
+	return r, err
 }
 
 // prepare validates cases and options before any receive.

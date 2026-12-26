@@ -1,10 +1,14 @@
 package expect
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const defaultEscape = 0x1d // Control-]
 
-// InteractOption configures Interact.
+// InteractOption configures Interact. Options copy caller-supplied slices
+// when created.
 type InteractOption func(*interactOptions) error
 
 type interactOptions struct {
@@ -43,16 +47,20 @@ func WithoutEscape() InteractOption {
 }
 
 // WithInteractInputCases matches operator input: text patterns, EOF (input
-// closed) and Timeout (input idle, see WithInteractInputTimeout). Matched
+// closed), Timeout (idle, see WithInteractInputTimeout) or Default. Matched
 // text is not forwarded unless WithInteractInputForward. Input that might
 // begin a match is held back: a literal holds only its possible prefix, a
 // regular expression holds the current line until it ends or the input is
 // idle.
 func WithInteractInputCases(cases ...Case) InteractOption {
+	cases = slices.Clone(cases)
 	return func(o *interactOptions) error {
 		for i, c := range cases {
 			if err := c.validate(i, false); err != nil {
 				return err
+			}
+			if c.Pattern.kind == patternFullBuffer {
+				return configError("interact input case", "FullBuffer requires peer output")
 			}
 			if c.NoConsume || len(c.Sessions) > 0 {
 				return configError("interact input case", "NoConsume and Sessions are not supported")
@@ -71,6 +79,10 @@ func WithInteractInputCases(cases ...Case) InteractOption {
 // With forwarding disabled, overflow without a FullBuffer case leaves
 // the input pending and returns ErrBufferLimit, even at EOF.
 func WithInteractOutputCases(cases ...Case) InteractOption {
+	cases = slices.Clone(cases)
+	for i := range cases {
+		cases[i].Sessions = slices.Clone(cases[i].Sessions)
+	}
 	return func(o *interactOptions) error {
 		for i, c := range cases {
 			if err := c.validate(i, false); err != nil {
@@ -97,6 +109,7 @@ func WithInteractInputTimeout(d time.Duration) InteractOption {
 // WithInteractMatchOptions configures output matching, for example a
 // WithTimeout that ends an unattended interaction (default: no timeout).
 func WithInteractMatchOptions(opts ...MatchOption) InteractOption {
+	opts = slices.Clone(opts)
 	return func(o *interactOptions) error {
 		o.match = append(o.match, opts...)
 		return nil
@@ -129,9 +142,10 @@ func WithInteractOutputForward(enabled bool) InteractOption {
 	}
 }
 
-// WithInteractCookedCallbacks restores the operator terminal to its
-// original mode while handlers run, so they can prompt normally. Only
-// InteractTerminal accepts it.
+// WithInteractCookedCallbacks pauses terminal reads and restores the
+// operator's original mode and descriptor flags while each handler runs.
+// Handlers can read replies to their own prompts. Only InteractTerminal
+// accepts it.
 func WithInteractCookedCallbacks() InteractOption {
 	return func(o *interactOptions) error {
 		o.cooked = true

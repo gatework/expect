@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gatework/expect/internal/scan"
@@ -24,36 +25,28 @@ type entry struct {
 // member is one session taking part in a wait: a single Expect has one,
 // a Group several.
 type member struct {
-	ruled            bool
-	collect          bool // record consumed bytes in out (WithOutput)
-	group            bool
-	forwarding       bool // unmatched input is forwarded before trimming
-	skipSessionRules bool // internal exchanges match only their own cases
+	collect          bool   // record consumed bytes in out (WithOutput)
+	group            *Group // current membership bounds a group handler's context
+	forwarding       bool   // unmatched input is forwarded before trimming
+	skipSessionRules bool   // internal exchanges match only their own cases
 	l                *lease
 	s                *Session
 	cases            []entry // foreground cases selecting this session
 	call             []entry // WithRules
 	before           []entry
 	after            []entry
-	rulesAt          uint64
-	rewrites         uint64 // the session's rewrites when scans last restarted
+	rules            *ruleSet // snapshot used to build before and after
+	rewrites         uint64   // the session's rewrites when scans last restarted
+	lineStart        int      // final line of the prefix rx[:lineScanned]
+	lineScanned      int
 	// settling is a Settle case waiting for quiet input since version
 	// settleAt; it fires at settleDue unless input changes first.
 	settling  *entry
 	settleAt  uint64
 	settleDue time.Time
-	lazy      *lazyText // the returning result's text still to take from out
-	remaining int       // bytes left under WithOutputLimit, negative if unbounded
-	out       []byte    // bytes consumed by matches, in order
-	preview   string    // immutable prefix shared across repeated NoConsume results
-}
-
-// lazyText describes a returning result whose text is taken from the end
-// of the collected output instead of being copied: its last tail bytes,
-// Before up to split and, with match, Match from split.
-type lazyText struct {
-	tail, split int
-	match       bool
+	remaining int             // bytes left under WithOutputLimit, negative if unbounded
+	out       strings.Builder // bytes consumed by matches, in order
+	preview   string          // immutable prefix shared across repeated NoConsume results
 }
 
 // A group can bind most cases to other sessions. Allocate one contiguous
@@ -118,32 +111,23 @@ func (m *member) admitText(e *entry, mt scan.Match) error {
 
 // fireText handles a match already accepted by admitText.
 func (m *member) fireText(ctx context.Context, e *entry, mt scan.Match) outcome {
+	if e.c.NoConsume {
+		r := m.result(e, m.s.rx[:mt.End], mt, "")
+		e.previewEnd = mt.End
+		return m.handle(ctx, e, r, mt.End)
+	}
 	keep := mt.End
 	if e.c.Omit {
 		keep = mt.Start
 	}
-	if !e.c.NoConsume {
-		if err := m.limitOutput(mt.End, keep, false); err != nil {
-			return m.failure(err)
-		}
+	text, err := m.collectOutput(keep)
+	if err != nil {
+		m.l.consume(mt.End)
+		return m.failure(err)
 	}
-	// A returning match without handler takes its text from Output, so
-	// a large output is copied once; an omitted match is not in Output.
-	lazy := m.collect && e.c.Handler == nil && !e.c.NoConsume
-	var lt *lazyText
-	if lazy {
-		lt = &lazyText{tail: mt.Start, split: mt.Start}
-		if !e.c.Omit {
-			lt.tail, lt.match = mt.End, true
-		}
-	}
-	r := m.result(e, m.s.rx[:mt.End], mt, lt)
-	if e.c.NoConsume {
-		e.previewEnd = mt.End
-		return m.handle(ctx, e, r, mt.End)
-	}
-	m.take(mt.End, keep, false)
-	m.lazy = lt
+	r := m.result(e, m.s.rx[:mt.End], mt, text)
+	m.l.consume(mt.End)
+	m.reset()
 	return m.handle(ctx, e, r, mt.End)
 }
 
@@ -158,50 +142,48 @@ func (m *member) fireEvent(ctx context.Context, e *entry, takeAll bool) outcome 
 
 // handleEvent consumes an admitted event after any required forwarding.
 func (m *member) handleEvent(ctx context.Context, e *entry, takeAll bool) outcome {
-	n := 0
-	if takeAll {
-		n = len(m.s.rx)
-	}
-	if err := m.limitOutput(n, n, takeAll); err != nil {
-		return m.failure(err)
-	}
 	r := failed(m.s.id, nil)
-	lazy := m.collect && e.c.Handler == nil
-	if !lazy {
-		r.Before = string(m.s.rx[:n])
-	}
 	r.Name, r.Scope = e.c.Name, e.scope
 	r.CaseIndex, r.RuleIndex = e.indices()
 	// A timeout observes the clock without consuming input. Preserve
 	// previews and the quiet period of a pending Settle candidate.
-	if takeAll {
-		m.take(n, n, true)
+	if !takeAll {
+		return m.handle(ctx, e, r, 0)
 	}
-	if lazy {
-		m.lazy = &lazyText{tail: n, split: n}
+	text, err := m.collectOutput(len(m.s.rx))
+	if err == nil && (!m.collect || e.c.Handler != nil) {
+		text = string(m.s.rx)
 	}
-	return m.handle(ctx, e, r, n)
+	m.l.consumeAll()
+	m.reset()
+	if err != nil {
+		return m.failure(err)
+	}
+	r.Before = text
+	return m.handle(ctx, e, r, len(text))
 }
 
 // handle reports a match of n bytes and runs its handler.
 func (m *member) handle(ctx context.Context, e *entry, r Result, n int) outcome {
 	ev := Event{Op: OpMatch, Case: e.c.Name, Scope: e.scope, CaseIndex: r.CaseIndex, Bytes: n}
-	if err := m.s.emit(ctx, ev); err != nil {
-		return m.failure(err)
-	}
+	m.s.emit(ctx, ev)
 	if e.c.Handler == nil {
 		return outcome{m: m, r: r, act: Return}
 	}
 	act, err := m.invoke(ctx, e.c.Handler, r)
-	return outcome{m: m, r: r, act: act, err: err}
+	if err != nil {
+		return m.failure(err)
+	}
+	return outcome{m: m, r: r, act: act}
 }
 
-// invoke bounds a group callback by the lifetime of its matched session.
+// invoke applies the receiver's callback scope to the selected handler.
 func (m *member) invoke(ctx context.Context, handler Handler, r Result) (Action, error) {
-	if m.group {
-		var cancel context.CancelFunc
-		ctx, cancel = m.s.scoped(ctx)
-		defer cancel()
+	if m.group != nil {
+		return m.group.invoke(ctx, handler, m.s, r)
+	}
+	if m.l.wrapHandler != nil {
+		handler = m.l.wrapHandler(handler)
 	}
 	return handler(ctx, m.s, r)
 }
@@ -242,7 +224,7 @@ func (m *member) scanText(o matchOptions) (*entry, scan.Match, bool) {
 			el := lim
 			el.After = e.previewEnd
 			if e.c.Settle > 0 {
-				line := len(m.s.rx) - bytes.LastIndexByte(m.s.rx, '\n') - 1
+				line := m.lastLineLen()
 				if line == 0 {
 					continue // a prompt is never an empty line
 				}
@@ -264,6 +246,17 @@ func (m *member) scanText(o matchOptions) (*entry, scan.Match, bool) {
 		}
 	}
 	return nil, scan.Match{}, false
+}
+
+// lastLineLen shares the search for the last LF across Settle cases.
+// Between restarts the input only grows, even on a long line without LF.
+func (m *member) lastLineLen() int {
+	rx := m.s.rx
+	if i := bytes.LastIndexByte(rx[m.lineScanned:], '\n'); i >= 0 {
+		m.lineStart = m.lineScanned + i + 1
+	}
+	m.lineScanned = len(rx)
+	return len(rx) - m.lineStart
 }
 
 // hold returns how many pending bytes no text case or rule of any group
@@ -349,39 +342,30 @@ func (m *member) refreshRules() {
 		return
 	}
 	rs := m.s.rules.Load()
-	if m.ruled && rs.version == m.rulesAt {
+	if m.rules == rs {
 		return
 	}
-	m.before, m.after = newEntries(rs.before, ScopeBefore, m.s), newEntries(rs.after, ScopeAfter, m.s)
-	m.rulesAt, m.ruled = rs.version, true
+	m.before = newEntries(rs.before, ScopeBefore, m.s)
+	m.after = newEntries(rs.after, ScopeAfter, m.s)
+	m.rules = rs
 }
 
-// limitOutput charges the bytes kept by a match independently of output
-// collection. A crossing match is consumed without invoking its handler.
-func (m *member) limitOutput(n, keep int, takeAll bool) error {
-	if m.remaining < 0 {
-		return nil
-	}
-	if keep <= m.remaining {
+// collectOutput charges a match against the output budget and returns
+// just the newly collected text. Callers consume the match even on error.
+func (m *member) collectOutput(keep int) (string, error) {
+	var err error
+	if m.remaining >= 0 {
+		if keep > m.remaining {
+			keep, err = m.remaining, ErrOutputLimit
+		}
 		m.remaining -= keep
-		return nil
 	}
-	m.take(n, m.remaining, takeAll)
-	return ErrOutputLimit
-}
-
-// take consumes the first n pending bytes of a match, collecting the
-// first keep of them when asked, and forgets search progress.
-func (m *member) take(n, keep int, takeAll bool) {
-	if m.collect {
-		m.out = append(m.out, m.s.rx[:keep]...)
+	if !m.collect || keep == 0 {
+		return "", err
 	}
-	if takeAll {
-		m.l.consumeAll()
-	} else {
-		m.l.consume(n)
-	}
-	m.reset()
+	start := m.out.Len()
+	m.out.Write(m.s.rx[:keep])
+	return m.out.String()[start:], err
 }
 
 // reset forgets search progress after the buffer was consumed.
@@ -396,6 +380,7 @@ func (m *member) trim(n int) {
 
 func (m *member) restart(trimmed int) {
 	m.rewrites = m.s.rewrites
+	m.lineStart, m.lineScanned = 0, 0
 	m.settling = nil
 	m.preview = ""
 	for _, g := range m.groups() {
@@ -413,32 +398,7 @@ func (m *member) restart(trimmed int) {
 
 // finish completes the Output of a result this member returns.
 func (m *member) finish(r Result) Result {
-	if m.collect {
-		return m.output(r)
-	}
-	return r
-}
-
-// output sets r.Output from the collected bytes and fills a lazy result
-// with substrings of it.
-func (m *member) output(r Result) Result {
-	out := string(m.out)
-	r.Output = out
-	lt := m.lazy
-	m.lazy = nil
-	if lt == nil || r.CaseIndex < 0 && r.RuleIndex < 0 {
-		return r // not the lazy match: a failure, a handler's result
-	}
-	buf := out[len(out)-lt.tail:]
-	r.Before = buf[:lt.split]
-	if lt.match {
-		r.Match = buf[lt.split:]
-		for i, c := range r.Captures {
-			if c.Matched {
-				r.Captures[i].Text = buf[c.Start:c.End]
-			}
-		}
-	}
+	r.Output = m.out.String()
 	return r
 }
 
@@ -447,15 +407,15 @@ func (m *member) failure(err error) outcome {
 }
 
 func (m *member) pending() Result {
-	if m.l == nil || !m.l.held || m.l.draining {
+	if !m.l.held || m.l.draining {
 		return failed(m.s.id, nil)
 	}
 	return failed(m.s.id, m.s.rx)
 }
 
-// result describes a text match. With lt, Before (and with lt.match also
-// Match and captures) are left to output.
-func (m *member) result(e *entry, buf []byte, mt scan.Match, lt *lazyText) Result {
+// result shares collected text with the returning result. Give handlers
+// independent strings so they cannot inadvertently retain earlier output.
+func (m *member) result(e *entry, buf []byte, mt scan.Match, text string) Result {
 	r := Result{Session: m.s.id, Name: e.c.Name, Scope: e.scope, Start: mt.Start, End: mt.End}
 	r.CaseIndex, r.RuleIndex = e.indices()
 	p := e.c.Pattern
@@ -467,11 +427,12 @@ func (m *member) result(e *entry, buf []byte, mt scan.Match, lt *lazyText) Resul
 			m.preview = string(m.s.rx)
 		}
 		r.Before = m.preview[:mt.Start]
-	case lt == nil:
+	case text != "" && e.c.Handler == nil:
+		r.Before, r.Match = text[:mt.Start], text[mt.Start:]
+	default:
 		r.Before = string(buf[:mt.Start])
 	}
-	lazyMatch := lt != nil && lt.match
-	if !lazyMatch {
+	if r.Match == "" {
 		// An exact literal already owns an immutable copy of the match.
 		// A folded match must retain the peer's spelling.
 		if p.kind == patternLiteral && !p.fold {
@@ -492,7 +453,7 @@ func (m *member) result(e *entry, buf []byte, mt scan.Match, lt *lazyText) Resul
 		if g < len(names) {
 			c.Name = names[g]
 		}
-		if c.Matched && !lazyMatch {
+		if c.Matched {
 			c.Text = r.Match[a-mt.Start : b-mt.Start]
 		}
 		r.Captures[i] = c

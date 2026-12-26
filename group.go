@@ -40,7 +40,8 @@ func NewGroup(sessions ...*Session) (*Group, error) {
 // member matched. Case.Sessions binds a case to some members. Members are
 // served round-robin so a chatty member cannot starve the others. A
 // member's own Before and After rules apply to it. The relative timer
-// defaults to the first member's default timeout.
+// defaults to the first member's default timeout. Closing any current
+// member cancels a running handler's context.
 func (g *Group) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (*Session, Result, error) {
 	g.mu.Lock()
 	if g.run != nil {
@@ -67,7 +68,7 @@ func (g *Group) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (
 		return nil, failed("", nil), err
 	}
 	wake := make(chan struct{}, 1)
-	members, err := leaseGroup(ctx, sessions, wake, cases, o)
+	members, err := g.acquireMembers(ctx, sessions, wake, cases, o)
 	if err != nil {
 		return nil, failed("", nil), err
 	}
@@ -86,7 +87,8 @@ func (g *Group) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (
 	if err != nil {
 		m.waitFailed(ctx, OpExpect, o, err)
 	}
-	return m.s, r, m.s.completeWait(ctx, OpExpect, r, start, err)
+	m.s.emitWait(ctx, OpExpect, r, start, err)
+	return m.s, r, err
 }
 
 // Add makes s a member. During Expect, Add waits for an active keepalive
@@ -105,6 +107,27 @@ func (g *Group) Add(ctx context.Context, s *Session) error {
 // any unconsumed bytes kept for the next receiver.
 func (g *Group) Remove(ctx context.Context, s *Session) error {
 	return g.change(ctx, s, g.remove)
+}
+
+// invoke watches the current members only while the handler is running.
+// During Expect only the waiter changes membership, between callbacks.
+// No group lock is held across user code.
+func (g *Group) invoke(ctx context.Context, h Handler, s *Session, r Result) (Action, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, member := range g.members {
+		stop := member.onClose(cancel)
+		defer stop()
+	}
+	act, err := h(ctx, s, r)
+	if err != nil {
+		for _, member := range g.members {
+			if member.closed.Load() {
+				return act, member.closedErr(err)
+			}
+		}
+	}
+	return act, err
 }
 
 // change updates both member lists together. Only the waiter can edit its
@@ -167,7 +190,7 @@ func (g *Group) add(s *Session, w *waiter) admission {
 			return a
 		}
 		m := newMember(l, w.cases, w.o)
-		m.group = true
+		m.group = g
 		w.members = append(w.members, m)
 	}
 	g.members = append(g.members, s)
@@ -201,19 +224,19 @@ func (g *Group) check(s *Session) error {
 	return nil
 }
 
-// leaseGroup takes the input of every member, or of none.
-func leaseGroup(ctx context.Context, sessions []*Session, wake chan struct{}, cases []Case, o matchOptions) ([]*member, error) {
+// acquireMembers takes the input of every member, or of none.
+func (g *Group) acquireMembers(ctx context.Context, sessions []*Session, wake chan struct{}, cases []Case, o matchOptions) ([]*member, error) {
 	members := make([]*member, 0, len(sessions))
-	for _, s := range sessions {
-		l, err := s.acquire(ctx, wake)
-		if err != nil {
+	for i, s := range sessions {
+		l := &lease{s: s, wake: wake}
+		if err := l.acquire(ctx, nil, sessions[:i]...); err != nil {
 			for _, m := range members {
 				m.l.release()
 			}
 			return nil, err
 		}
 		m := newMember(l, cases, o)
-		m.group = true
+		m.group = g
 		members = append(members, m)
 	}
 	return members, nil

@@ -106,6 +106,31 @@ func TestMatcher_Hold(t *testing.T) {
 	}
 }
 
+func TestMatcher_HoldAllSlidingWindow(t *testing.T) {
+	t.Parallel()
+	for _, expr := range []string{"(?m)^abc$", `\babc`} {
+		t.Run(expr, func(t *testing.T) {
+			t.Parallel()
+			m, err := All(Regexp(regexp.MustCompile(expr)), mustLiteral(t, "!", false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := []byte("xabc\nabc\n")
+			lim := Limits{Window: len(buf)}
+			var st State
+			if _, ok := m.Find(buf, &st, lim); ok {
+				t.Fatal("matched without the second part")
+			}
+			cut := m.Hold(buf, lim.Window)
+			// The first abc becomes eligible as the window advances.
+			got, ok := m.Find(append(buf, '!'), &st, lim)
+			if !ok || got.Start != 1 || cut > got.Start {
+				t.Fatalf("released %d bytes before match %+v, found %v", cut, got, ok)
+			}
+		})
+	}
+}
+
 func TestGlob(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -217,6 +242,27 @@ func mustGlob(tb testing.TB, pattern string) *Matcher {
 		tb.Fatal(err)
 	}
 	return Regexp(re)
+}
+
+func TestMatcher_POSIXOptionalRepeat(t *testing.T) {
+	t.Parallel()
+	for _, expr := range []string{"a+?b", "a{2}?b", "(ab)+?c"} {
+		t.Run(expr, func(t *testing.T) {
+			t.Parallel()
+			// POSIX parses the repeated expression itself as optional.
+			re := regexp.MustCompilePOSIX(expr)
+			m := Regexp(re)
+			buf := []byte("xbc")
+			var st State
+			for n := 1; n <= len(buf); n++ {
+				got, ok := m.Find(buf[:n], &st, Limits{})
+				want := re.FindIndex(buf[:n])
+				if (want != nil) != ok || ok && (got.Start != want[0] || got.End != want[1]) {
+					t.Fatalf("prefix %d: got %+v, %v, want %v", n, got, ok, want)
+				}
+			}
+		})
+	}
 }
 
 func TestRequiredLiteral(t *testing.T) {
@@ -427,5 +473,42 @@ func TestMatcher_PreviewAssertions(t *testing.T) {
 	st.Reset()
 	if got, ok := m.Find([]byte("ab"), &st, Limits{}); !ok || got.Start != 0 {
 		t.Fatal("stale preview")
+	}
+}
+
+func TestMatcher_BorrowedPreviewAcrossChunks(t *testing.T) {
+	t.Parallel()
+	const expr = `(?m)^a.*|\bwrong|(b|bc)`
+	longest := regexp.MustCompile(expr)
+	longest.Longest()
+	for _, tt := range []struct {
+		name              string
+		re                *regexp.Regexp
+		first, more, want string
+	}{
+		{"first", regexp.MustCompile(expr), "a", "wrongbc", "b"},
+		{"longest", longest, "a", "wrongbc", "bc"},
+		{"posix", regexp.MustCompilePOSIX(`^a.*|^(b|bc)`), "a", "b\nbc", "bc"},
+		{"posix greed", regexp.MustCompilePOSIX(`^a.*|(b|bc)`), "a", "bc", "bc"},
+		{"multibyte", regexp.MustCompile(`^界.*|\Bwrong|(b)`), "界", "wrongb", "b"},
+		{"line break", regexp.MustCompile(`(?ms)^a.*|^(b)`), "a\n", "b", "b"},
+		{"begin text", regexp.MustCompile(`^a.*|^wrong|(b)`), "a", "wrongb", "b"},
+		{"open quote", regexp.MustCompile(`^a.*|(b)\Q`), "a", "b", "b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := Regexp(tt.re)
+			var state State
+			first, ok := m.Find([]byte(tt.first), &state, Limits{})
+			if !ok || first.End != len(tt.first) {
+				t.Fatalf("first preview %+v", first)
+			}
+			buf := []byte(tt.first + tt.more)
+			got, ok := m.Find(buf, &state, Limits{After: first.End})
+			at := bytes.LastIndex(buf, []byte(tt.want))
+			if !ok || got.Start != at || got.End != at+len(tt.want) || len(got.Groups) != 4 || got.Groups[2] != got.Start || got.Groups[3] != got.End {
+				t.Fatalf("resumed at %d: %+v, want %q at %d", first.End, got, tt.want, at)
+			}
+		})
 	}
 }

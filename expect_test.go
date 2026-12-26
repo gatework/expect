@@ -120,6 +120,58 @@ func TestSession_RuleLimit(t *testing.T) {
 	})
 }
 
+func TestSession_HandlerFailure(t *testing.T) {
+	t.Parallel()
+	const input = "head!tail"
+	failure := errors.New("handler stopped")
+	fail := func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		return expect.Continue, failure
+	}
+	for _, tt := range []struct {
+		name         string
+		cases        []expect.Case
+		opts         []expect.MatchOption
+		tail, output string
+	}{
+		{
+			name: "consuming match", tail: "tail", output: "head!",
+			cases: []expect.Case{{Pattern: expect.Literal("!"), Handler: fail}},
+		},
+		{
+			name: "preview", tail: input,
+			cases: []expect.Case{{Pattern: expect.Literal("!"), Handler: fail, NoConsume: true}},
+		},
+		{
+			name: "timeout rule", tail: input,
+			opts: []expect.MatchOption{expect.WithRules(expect.Case{Pattern: expect.Timeout(), Handler: fail})},
+		},
+		{
+			name: "streaming fallback", tail: "!tail",
+			opts: []expect.MatchOption{expect.WithStreamingFallback(fail)},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t, expect.WithBufferLimit(len(input)))
+				p.say(input)
+				synctest.Wait()
+				r, err := s.Poll(t.Context(), tt.cases, append(tt.opts, expect.WithOutput())...)
+				if !errors.Is(err, failure) || r.CaseIndex != -1 || r.RuleIndex != -1 || r.Match != "" {
+					t.Fatalf("failure returned %v, %v", r, err)
+				}
+				if r.Before != tt.tail || r.Output != tt.output {
+					t.Fatalf("pending %q, output %q, want %q, %q", r.Before, r.Output, tt.tail, tt.output)
+				}
+				next, err := s.Poll(t.Context(), []expect.Case{lit("tail", "tail")})
+				if err != nil || next.Buffer() != r.Before {
+					t.Fatalf("next poll returned %q, %v", next.Buffer(), err)
+				}
+			})
+		})
+	}
+}
+
 func TestSession_TimeoutKeepsInput(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -361,6 +413,48 @@ func TestSession_PollStopsAfterCancellation(t *testing.T) {
 	})
 }
 
+func TestSession_PollContinuesAfterTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		event   expect.Pattern
+		action  expect.Action
+		prompt  string
+		wantErr error
+	}{
+		{"new rule", expect.Timeout(), expect.Continue, "#", nil},
+		{"no match", expect.Default(), expect.ContinueKeepTimer, "later", expect.ErrTimeout},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				p.say("ready#")
+				synctest.Wait()
+				calls := 0
+				event := expect.Case{Pattern: tt.event, Limit: expect.Unlimited}
+				event.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+					calls++
+					if calls > 1 {
+						t.Fatal("repeated event without a new timeout")
+					}
+					p.say("later")
+					synctest.Wait()
+					return tt.action, s.SetRules([]expect.Case{lit("prompt", tt.prompt)}, nil)
+				}
+				r, err := s.Poll(t.Context(), []expect.Case{event})
+				if calls != 1 || !errors.Is(err, tt.wantErr) || r.Buffer() != "ready#" || (err == nil && r.Match != "#") {
+					t.Fatalf("handler calls %d, result %+v, err %v", calls, r, err)
+				}
+				next, err := s.Poll(t.Context(), []expect.Case{lit("next", "later")})
+				if err != nil || next.Match != "later" {
+					t.Fatalf("next poll %+v, err %v", next, err)
+				}
+			})
+		})
+	}
+}
+
 func TestSession_PollUsesQueuedInputAtEntry(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -416,4 +510,26 @@ func TestWithStreamingFallback(t *testing.T) {
 	if pieces == 0 || streamed.String()+r.Before != body {
 		t.Fatalf("%d pieces, rebuilt %d of %d bytes", pieces, streamed.Len()+len(r.Before), len(body))
 	}
+}
+
+func TestSession_NoConsumeGreedyPreview(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		p.say("a")
+		synctest.Wait()
+		c := expect.Case{Pattern: expect.MustCompile(`(?m)^a.*|\bwrong|(b)`), NoConsume: true}
+		c.Handler = func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+			if r.Match == "a" {
+				p.say("wrongb")
+				synctest.Wait()
+				return expect.Continue, nil
+			}
+			return expect.Return, nil
+		}
+		r, err := s.Expect(t.Context(), []expect.Case{c}, expect.WithTimeout(time.Second))
+		if err != nil || r.Before != "awrong" || r.Match != "b" || len(r.Captures) != 1 || r.Captures[0].Start != len("awrong") {
+			t.Fatalf("preview after append: %q %q, %v", r.Before, r.Match, err)
+		}
+	})
 }

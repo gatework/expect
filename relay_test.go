@@ -462,22 +462,59 @@ func TestRelay_PreviewsInOneRead(t *testing.T) {
 
 func TestRelay_SlidingWindowAssertion(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s, p := pipe(t)
-		var out bytes.Buffer
-		done := make(chan error, 1)
-		go func() {
-			c := expect.Case{Pattern: expect.MustCompile(`(?m)^abc$`)}
-			route := expect.Route{Source: s, Output: &out, Cases: []expect.Case{c}}
-			done <- expect.Relay(t.Context(), []expect.Route{route}, expect.WithSearchWindow(5))
-		}()
-		p.say("xabc\n")
-		synctest.Wait()
-		p.say("x")
-		synctest.Wait()
-		_ = p.conn.Close()
-		if err := <-done; err != nil || out.String() != "x" {
-			t.Fatalf("forwarded %q, err=%v", out.String(), err)
-		}
-	})
+	line := expect.MustCompile(`(?m)^abc$`)
+	for _, tt := range []struct {
+		name        string
+		pattern     expect.Pattern
+		window      int
+		first, next string
+	}{
+		{"regexp", line, 5, "xabc\n", "x"},
+		{"all", expect.All(line, expect.Literal("!")), 9, "xabc\nabc\n", "!"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				var out bytes.Buffer
+				done := make(chan error, 1)
+				go func() {
+					c := expect.Case{Pattern: tt.pattern}
+					route := expect.Route{Source: s, Output: &out, Cases: []expect.Case{c}}
+					done <- expect.Relay(t.Context(), []expect.Route{route}, expect.WithSearchWindow(tt.window))
+				}()
+				p.say(tt.first)
+				synctest.Wait()
+				p.say(tt.next)
+				synctest.Wait()
+				_ = p.conn.Close()
+				if err := <-done; err != nil || out.String() != "x" {
+					t.Fatalf("forwarded %q, err=%v", out.String(), err)
+				}
+			})
+		})
+	}
+}
+
+type panicOutput struct{}
+
+func (panicOutput) Write([]byte) (int, error) { panic("private output details") }
+
+func TestRelay_FinalOutputPanic(t *testing.T) {
+	t.Parallel()
+	s, p := pipe(t)
+	if err := s.RedactPattern(regexp.MustCompile(`key=(.+)`)); err != nil {
+		t.Fatal(err)
+	}
+	p.say("key=fixture!")
+	cause := errors.New("handler failed")
+	c := lit("end", "!")
+	c.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		return expect.Return, cause
+	}
+	err := forwardPending(t.Context(), s, panicOutput{}, []expect.Case{c}, true)
+	ce, ok := errors.AsType[*expect.CallbackError](err)
+	if !ok || ce.Kind != expect.CallbackPanicked || !errors.Is(err, cause) || strings.Contains(err.Error(), "private output details") {
+		t.Fatalf("Relay returned %v", err)
+	}
 }

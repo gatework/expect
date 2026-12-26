@@ -40,7 +40,6 @@ func ExampleSession_Expect() {
 	s, err := expect.NewSession(local,
 		expect.WithLineEnding("\r"),
 		expect.WithLabel("router"),
-		expect.WithoutRecording(), // examples keep ~/.local/share/gatework/expect clean
 		expect.WithBefore(pager),
 	)
 	if err != nil {
@@ -93,7 +92,7 @@ func ExampleSession_Exchange() {
 			_, _ = io.WriteString(remote, "Y\r\nInfo: Succeeded.\r\n[r1]")
 		}
 	}()
-	s, err := expect.NewSession(local, expect.WithLineEnding("\r"), expect.WithoutRecording(),
+	s, err := expect.NewSession(local, expect.WithLineEnding("\r"),
 		expect.WithBefore(expect.Case{Name: "confirm", Pattern: expect.Literal("[Y/N]:"), Handler: expect.ReplyLineThenContinue("Y")}))
 	if err != nil {
 		panic(err)
@@ -119,7 +118,7 @@ func ExampleSession_StartBackground() {
 		_, _ = io.WriteString(remote, "%LINK-3-UPDOWN: Interface Gi0/1, changed state to down\n")
 		_, _ = io.WriteString(remote, "router#")
 	}()
-	s, err := expect.NewSession(local, expect.WithoutRecording())
+	s, err := expect.NewSession(local)
 	if err != nil {
 		panic(err)
 	}
@@ -156,7 +155,7 @@ func ExampleSession_Exchange_device() {
 		_, _ = io.WriteString(remote, "show clock\r\n\x1b[32m10:00:00 CST\x1b[0m\r\n\x1b[1mr1#\x1b[0m")
 		_, _ = remote.Read(buf) // wait for the session to close
 	}()
-	s, err := expect.NewSession(local, expect.WithLineEnding("\r"), expect.WithoutRecording(), expect.WithTerminalFilter())
+	s, err := expect.NewSession(local, expect.WithLineEnding("\r"), expect.WithTerminalFilter())
 	if err != nil {
 		panic(err)
 	}

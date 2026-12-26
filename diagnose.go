@@ -30,10 +30,10 @@ func WithMatchTrace(n int) SessionOption {
 
 // tail returns the last n bytes of p redacted and quoted for a log line.
 func (s *Session) tail() string {
-	s.diagMu.Lock()
+	s.redactMu.Lock()
 	f := s.rxFilter.Clone()
-	s.diagMu.Unlock()
-	out := f.Tail(s.rx, s.o.trace, s.rxTrimmed, s.rxPartialLine, s.rxErr != nil)
+	s.redactMu.Unlock()
+	out := f.Tail(s.rx, s.o.trace, s.rxTrimmed, s.rxPartialLine, cleanEOF(s.rxErr))
 	for len(out) > 0 && !utf8.RuneStart(out[0]) {
 		out = out[1:]
 	}
@@ -54,12 +54,11 @@ func (m *member) trace(ctx context.Context, hit *entry) {
 		attrs = append(attrs, slog.String("settling", m.settling.label()))
 	}
 	s.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelDebug, "expect: scan", attrs...)
-	s.checkDiagnostic()
 }
 
 // waitFailed logs a failed wait at Info with what an operator needs to
 // tell why: the cases waited for, the pending input, how long the peer
-// was silent and the transcript to open. A cancelled wait is the
+// was silent. A cancelled wait is the
 // caller's decision and logs at Debug.
 func (m *member) waitFailed(ctx context.Context, op Operation, o matchOptions, err error) {
 	s := m.s
@@ -75,13 +74,12 @@ func (m *member) waitFailed(ctx context.Context, op Operation, o matchOptions, e
 		slog.String("op", string(op)), slog.String("err_class", string(classify(err))),
 		slog.Any("cases", m.labels()), slog.Int("pending", len(s.rx)),
 		slog.Duration("idle_for", s.Stats().Idle(time.Now()).Round(time.Millisecond)),
-		slog.Duration("timeout", o.timeout), slog.Any("transcript", s.tr.Paths()),
+		slog.Duration("timeout", o.timeout),
 	}
 	if s.o.trace > 0 {
 		attrs = append(attrs, slog.String("tail", s.tail()))
 	}
 	s.log.LogAttrs(ctx, level, "expect: wait failed", attrs...)
-	s.checkDiagnostic()
 }
 
 // labels names the member's cases in priority order.

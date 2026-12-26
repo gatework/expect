@@ -5,16 +5,13 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 )
 
 // breakConn is a transport that records break requests.
@@ -37,7 +34,7 @@ func TestSession_SendBreak(t *testing.T) {
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close() })
 	bc := &breakConn{Conn: local, breaks: make(chan time.Duration, 1)}
-	bs, err := expect.NewSession(bc, expect.WithoutRecording())
+	bs, err := expect.NewSession(bc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,11 +150,11 @@ func TestSession_SendPacedCancel(t *testing.T) {
 // sizeConn is a transport that records window changes.
 type sizeConn struct {
 	net.Conn
-	sizes chan [2]int
+	sizes [][2]int
 }
 
 func (c *sizeConn) SetSize(rows, cols int) error {
-	c.sizes <- [2]int{rows, cols}
+	c.sizes = append(c.sizes, [2]int{rows, cols})
 	return nil
 }
 
@@ -167,43 +164,28 @@ func TestSession_Resize(t *testing.T) {
 	if err := s.Resize(24, 80); !errors.Is(err, expect.ErrResizeUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("plain transport: %v", err)
 	}
-	c := record.DefaultConfig()
-	c.Dir = t.TempDir()
-	rec, err := record.New(c)
-	if err != nil {
-		t.Fatal(err)
-	}
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close() })
-	sc := &sizeConn{Conn: local, sizes: make(chan [2]int, 1)}
-	rs, err := expect.NewSession(sc, expect.WithRecorder(rec))
+	sc := &sizeConn{Conn: local}
+	rs, err := expect.NewSession(sc)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rs.Close() })
 	if err := rs.Resize(0, 80); !errors.As(err, new(*expect.ConfigError)) {
 		t.Fatalf("zero rows: %v", err)
 	}
 	if err := rs.Resize(40, 132); err != nil {
 		t.Fatal(err)
 	}
-	if got := <-sc.sizes; got != [2]int{40, 132} {
-		t.Fatalf("size %v", got)
+	if err := rs.Close(); err != nil {
+		t.Fatal(err)
 	}
-	paths := rs.Transcript()
-	_ = rs.Close()
-	for _, path := range paths {
-		if !strings.HasSuffix(path, ".cast") {
-			continue
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cast, err := record.ReadCast(f)
-		_ = f.Close()
-		if err != nil || len(cast.Frames) != 1 || cast.Frames[0].Kind != record.FrameResize || cast.Frames[0].Data != "132x40" {
-			t.Fatalf("cast %+v, %v", cast, err)
-		}
+	if err := rs.Resize(24, 80); !errors.Is(err, expect.ErrClosed) {
+		t.Fatalf("resize after close: %v", err)
+	}
+	if !slices.Equal(sc.sizes, [][2]int{{40, 132}}) {
+		t.Fatalf("unexpected terminal sizes %v", sc.sizes)
 	}
 }
 
@@ -239,7 +221,7 @@ func TestSession_CancellationBeforeWriteAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c := &cancelingDeadlineConn{chunkWriter: &chunkWriter{chunkConn: newChunkConn(nil)}, cancel: cancel}
-	s, err := expect.NewSession(c, expect.WithoutRecording())
+	s, err := expect.NewSession(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +237,7 @@ func TestSession_CancellationBeforeWriteAdmission(t *testing.T) {
 func TestSession_SendSlowChunks(t *testing.T) {
 	t.Parallel()
 	c := &chunkWriter{chunkConn: newChunkConn(nil)}
-	s, err := expect.NewSession(c, expect.WithoutRecording())
+	s, err := expect.NewSession(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +251,7 @@ func TestSession_SendSlowChunks(t *testing.T) {
 func TestSession_PacedWritten(t *testing.T) {
 	t.Parallel()
 	c := &chunkWriter{chunkConn: newChunkConn(nil), failAt: 2}
-	s, err := expect.NewSession(c, expect.WithoutRecording())
+	s, err := expect.NewSession(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,49 +260,6 @@ func TestSession_PacedWritten(t *testing.T) {
 	we, ok := errors.AsType[*expect.WriteError](err)
 	if !ok || we.Written != 2 || n != 2 || s.Stats().Sent != 2 || !errors.Is(s.Err(), we) || len(c.writes) != 2 {
 		t.Fatalf("n=%d err=%v stats=%+v writes=%d", n, err, s.Stats(), len(c.writes))
-	}
-}
-
-func TestSession_SendAndRecordingFailure(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct {
-		name    string
-		cancel  bool
-		written int
-		want    error
-	}{
-		{name: "before admission", cancel: true, want: context.Canceled},
-		{name: "partial write", written: 1, want: io.ErrUnexpectedEOF},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			sink := &recordFailureSink{err: errors.New("recording unavailable")}
-			c := &chunkWriter{chunkConn: newChunkConn(nil), failAt: 1}
-			s, err := expect.NewSession(c, expect.WithRecorder(requiredRecorder(t, record.FormatJSONL, sink)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			sink.fail.Store(true)
-			n, err := s.SendPaced(ctx, "ab", func(int) time.Duration {
-				if tt.cancel {
-					cancel()
-				}
-				return 0
-			})
-			if n != tt.written || !errors.Is(err, tt.want) || !errors.Is(err, sink.err) {
-				t.Errorf("SendPaced returned %d, %v, want %d and both failures", n, err, tt.written)
-			}
-			write, admitted := errors.AsType[*expect.WriteError](err)
-			if admitted != (tt.written > 0) || admitted && write.Written != n {
-				t.Errorf("unexpected write error %v", write)
-			}
-			if _, err := s.Send(t.Context(), "next"); !errors.Is(err, expect.ErrClosed) {
-				t.Fatalf("session still usable after failed recording: %v", err)
-			}
-		})
 	}
 }
 
@@ -359,7 +298,7 @@ func TestSession_CanceledWriteEndCause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		local, remote := net.Pipe()
 		defer remote.Close()
-		s, err := expect.NewSession(closeOnlyConn{local}, expect.WithoutRecording())
+		s, err := expect.NewSession(closeOnlyConn{local})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -400,7 +339,7 @@ func TestSession_FailedDeadlineInterrupt(t *testing.T) {
 		local, remote := net.Pipe()
 		defer remote.Close()
 		c := rejectedInterrupt{Conn: local, err: errors.New("cannot interrupt using a deadline")}
-		s, err := expect.NewSession(c, expect.WithoutRecording(), expect.WithWriteTimeout(0))
+		s, err := expect.NewSession(c, expect.WithWriteTimeout(0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -477,7 +416,7 @@ func TestSession_SendJoinsInterrupt(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := &racingWrite{chunkConn: newChunkConn(nil), cancel: cancel, entered: make(chan struct{}), release: make(chan struct{}), fallback: fallback}
-			s, err := expect.NewSession(c, expect.WithoutRecording())
+			s, err := expect.NewSession(c)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -541,5 +480,39 @@ func TestSession_PacerAbortsPartialWrite(t *testing.T) {
 				t.Fatalf("send after failure: %v", err)
 			}
 		})
+	}
+}
+
+type invalidCountConn struct {
+	*chunkConn
+	writes int
+	count  int
+}
+
+func (c *invalidCountConn) Write(p []byte) (int, error) {
+	c.writes++
+	if c.writes == 1 {
+		return len(p), nil
+	}
+	return c.count, nil
+}
+
+func TestSession_InvalidWriteCount(t *testing.T) {
+	t.Parallel()
+	for _, count := range []int{-1, 5} {
+		c := &invalidCountConn{chunkConn: newChunkConn(nil), count: count}
+		s, err := expect.NewSession(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		n, err := s.SendSlow(t.Context(), "abcdef", 2, 0)
+		we, ok := errors.AsType[*expect.WriteError](err)
+		if !ok || we.Written != 2 || n != 2 || s.Stats().Sent != 2 || c.writes != 2 {
+			t.Fatalf("count %d: n=%d, writes=%d, err=%v", count, n, c.writes, err)
+		}
+		if _, err := s.Send(t.Context(), "again"); !errors.Is(err, expect.ErrClosed) {
+			t.Fatalf("count %d: second Send: %v", count, err)
+		}
 	}
 }

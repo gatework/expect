@@ -42,30 +42,25 @@ func Relay(ctx context.Context, routes []Route, opts ...MatchOption) error {
 		return configError("relay", "no routes")
 	}
 	rs := make([]*relayRoute, 0, len(routes))
+	sources := make([]*Session, 0, len(routes))
 	defer func() {
 		for _, r := range rs {
 			r.l.release()
 		}
 	}()
 	for i, rt := range routes {
-		r, err := newRelayRoute(ctx, i, rt, routes[:i], opts)
+		r, err := newRelayRoute(ctx, i, rt, sources, opts)
 		if err != nil {
 			return err
 		}
 		rs = append(rs, r)
+		sources = append(sources, rt.Source)
 	}
 	serializeOutputs(rs)
 	start := time.Now()
 	err := runRoutes(ctx, rs)
-	if err == nil {
-		// Every route has stopped. Flush only bytes already forwarded to
-		// its redaction filter, including tails held by sibling routes.
-		for _, r := range rs {
-			err = errors.Join(err, r.finishOutput())
-		}
-	}
 	for _, r := range rs {
-		err = r.m.s.complete(ctx, Event{Op: OpRelay, Duration: time.Since(start)}, err)
+		r.m.s.emit(ctx, Event{Op: OpRelay, Duration: time.Since(start), Err: classify(err)})
 	}
 	return err
 }
@@ -73,34 +68,24 @@ func Relay(ctx context.Context, routes []Route, opts ...MatchOption) error {
 // serializeOutputs leaves distinct writers independent. Writers with
 // non-comparable values share one lock because they cannot be map keys.
 func serializeOutputs(routes []*relayRoute) {
-	if len(routes) < 2 {
-		return
-	}
-	locks := make(map[io.Writer]*sync.Mutex)
+	shared := make(map[io.Writer]*outputWriter)
+	var fallback sync.Mutex
 	for _, r := range routes {
-		key := r.rt.Output
-		if key == nil {
+		dst := r.rt.Output
+		switch {
+		case dst == nil:
 			continue
+		case len(routes) == 1:
+			r.out = &outputWriter{dst: dst}
+		case !reflect.ValueOf(dst).Comparable():
+			r.out = &outputWriter{dst: dst, mu: &fallback}
+		default:
+			if shared[dst] == nil {
+				shared[dst] = &outputWriter{dst: dst, mu: new(sync.Mutex)}
+			}
+			r.out = shared[dst]
 		}
-		if !reflect.ValueOf(key).Comparable() {
-			key = nil
-		}
-		if locks[key] == nil {
-			locks[key] = &sync.Mutex{}
-		}
-		r.rt.Output = lockedOutput{mu: locks[key], dst: r.rt.Output}
 	}
-}
-
-type lockedOutput struct {
-	mu  *sync.Mutex
-	dst io.Writer
-}
-
-func (w lockedOutput) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.dst.Write(p)
 }
 
 // runRoutes cancels siblings on the first exit but joins every result.
@@ -117,18 +102,26 @@ func runRoutes(ctx context.Context, routes []*relayRoute) error {
 			normal := false
 			defer func() {
 				if recover() != nil {
-					errs[i] = &CallbackError{Kind: CallbackPanicked}
+					errs[i] = errors.Join(errs[i], &CallbackError{Kind: CallbackPanicked})
 				} else if !normal {
-					errs[i] = &CallbackError{Kind: CallbackExited}
+					errs[i] = errors.Join(errs[i], &CallbackError{Kind: CallbackExited})
 				}
 			}()
 			err := r.run(run)
-			normal = true
 			// Ignore only plain sibling cancellation. Wrapped errors may
 			// carry an admitted byte count or an independent close error.
 			if err != run.Err() { //nolint:errorlint // preserve wrapped cancellation and partial writes
 				errs[i] = err
 			}
+			// Stop siblings before writing the tail. Keep finalization
+			// inside this goroutine's panic and Goexit boundary.
+			cancel()
+			if r.out != nil {
+				if flushErr := r.finishOutput(); flushErr != nil && !errors.Is(errs[i], flushErr) {
+					errs[i] = errors.Join(errs[i], flushErr)
+				}
+			}
+			normal = true
 		})
 	}
 	wg.Wait()
@@ -143,17 +136,18 @@ type relayRoute struct {
 	m      *member
 	o      matchOptions
 	filter *outputFilter
+	out    *outputWriter
 	routed int // prefix of pending input already forwarded or withheld
 }
 
-func newRelayRoute(ctx context.Context, i int, rt Route, earlier []Route, opts []MatchOption) (*relayRoute, error) {
+func newRelayRoute(ctx context.Context, i int, rt Route, earlier []*Session, opts []MatchOption) (*relayRoute, error) {
 	if rt.Output != nil && isNil(rt.Output) {
 		return nil, configError("relay route", "nil output")
 	}
 	if rt.Source == nil || slices.Contains(rt.Targets, nil) {
 		return nil, configError("relay route", "nil session")
 	}
-	if slices.ContainsFunc(earlier, func(e Route) bool { return e.Source == rt.Source }) {
+	if slices.Contains(earlier, rt.Source) {
 		return nil, configError("relay route", "source in two routes")
 	}
 	o, err := rt.Source.prepare(rt.Cases, opts)
@@ -163,8 +157,8 @@ func newRelayRoute(ctx context.Context, i int, rt Route, earlier []Route, opts [
 	if !o.timeoutSet {
 		o.timeout = NoTimeout
 	}
-	l, err := rt.Source.acquireInput(ctx, nil, true)
-	if err != nil {
+	l := &lease{s: rt.Source, raw: true}
+	if err := l.acquire(ctx, nil, earlier...); err != nil {
 		return nil, err
 	}
 	m := newStreamMember(l, rt.Cases, o, true)
@@ -241,7 +235,7 @@ func (r *relayRoute) step(ctx context.Context, w *waiter, flush bool) (bool, err
 	if cleanEOF(s.rxErr) {
 		return true, nil
 	}
-	return true, errors.Join(s.closedErr(s.rxErr), r.finishOutput())
+	return true, s.closedErr(s.rxErr)
 }
 
 // forwardMatch forwards the prefix, giving the output filter the context
@@ -258,17 +252,14 @@ func (r *relayRoute) forwardMatch(ctx context.Context, start, end int) error {
 	}
 	skipped := r.m.s.rx[r.routed:end]
 	r.routed = end
-	if r.rt.Output == nil {
+	if r.out == nil {
 		return nil
 	}
-	return writeOutput(r.rt.Output, r.filter.Skip(skipped))
+	return r.out.write(r.filter.Skip(skipped))
 }
 
 func (r *relayRoute) finishOutput() error {
-	if r.rt.Output == nil {
-		return nil
-	}
-	return writeOutput(r.rt.Output, r.filter.Finish(r.m.s.rx[r.routed:], r.l.ended()))
+	return r.out.write(r.filter.Finish(r.m.s.rx[r.routed:], cleanEOF(r.m.s.rxErr)))
 }
 
 func (r *relayRoute) forwardTo(ctx context.Context, end int) error {
@@ -276,16 +267,17 @@ func (r *relayRoute) forwardTo(ctx context.Context, end int) error {
 		return nil
 	}
 	p := r.m.s.rx[r.routed:end]
-	if r.rt.Output != nil {
-		if err := writeOutput(r.rt.Output, r.filter.Append(p)); err != nil {
+	if r.out != nil {
+		if err := r.out.write(r.filter.Append(p)); err != nil {
 			return err
 		}
 	}
+	// A target failure does not roll back the output filter.
+	r.routed = end
 	for j, t := range r.rt.Targets {
 		if n, err := t.Send(ctx, string(p)); err != nil {
 			return &RouteError{Route: r.index, Target: j, Written: n, Cause: err}
 		}
 	}
-	r.routed = end
 	return nil
 }

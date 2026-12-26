@@ -31,16 +31,17 @@ const (
 // Matcher is an immutable compiled text pattern.
 type Matcher struct {
 	kind        kind
-	fold        bool           // case-insensitive literal or line
-	lineLocal   bool           // re can never match across a '\n'
-	leftContext bool           // a regexp assertion can inspect the preceding rune
-	reqFold     bool           // req is lower-case ASCII compared case-insensitively
-	padding     int            // trailing blanks required by Line
-	lit         []byte         // literal or line text
-	re          *regexp.Regexp // regexp, or the folded form of a literal
-	req         []byte         // bytes every match of re contains; nil when unknown
-	parts       []*Matcher     // conjunction members
-	fallback    []int          // prefix lengths for command echoes
+	fold        bool                  // case-insensitive literal or line
+	lineLocal   bool                  // re can never match across a '\n'
+	leftContext bool                  // a regexp assertion can inspect the preceding rune
+	reqFold     bool                  // req is lower-case ASCII compared case-insensitively
+	padding     int                   // trailing blanks required by Line
+	lit         []byte                // literal or line text
+	re          *regexp.Regexp        // regexp, or the folded form of a literal
+	resume      func() *regexp.Regexp // lazy search with one rune of context
+	req         []byte                // bytes every match of re contains; nil when unknown
+	parts       []*Matcher            // conjunction members
+	fallback    []int                 // prefix lengths for command echoes
 }
 
 // Match locates a match in the searched buffer. Offsets are half-open and
@@ -73,7 +74,6 @@ type State struct {
 	echoLen int
 	reqFrom int // no occurrence of the required literal starts before it
 	parts   []State
-	batch   *regexpBatch
 }
 
 // Literal matches text byte for byte, or case-insensitively when fold is set.
@@ -105,14 +105,6 @@ func Line(text []byte, fold bool) (*Matcher, error) {
 	}
 	padding := len(text) - len(bytes.TrimRight(text, linePadding))
 	return &Matcher{kind: kindLine, lit: slices.Clone(text), fold: fold, padding: padding}, nil
-}
-
-// Regexp searches with re, which the Matcher borrows: re must not be
-// changed (for example with Longest) afterwards.
-func Regexp(re *regexp.Regexp) *Matcher {
-	m := &Matcher{kind: kindRegexp}
-	m.setRegexp(re)
-	return m
 }
 
 // StarLiteral matches what the glob "*" followed by literal text matches,
@@ -161,7 +153,7 @@ func (m *Matcher) Find(buf []byte, st *State, lim Limits) (Match, bool) {
 		}
 		if lim.After > windowStart(0, len(buf), lim.Window) {
 			if m.leftContext {
-				return m.nextRegexp(buf, st, lim)
+				return m.nextRegexp(buf, lim)
 			}
 			lim.Window = len(buf) - lim.After
 		}
@@ -233,7 +225,9 @@ func (m *Matcher) holdPart(buf []byte, window int) int {
 			return mt.Start
 		}
 	case kindRegexp:
-		if m.lineLocal {
+		// A sliding window may enable an earlier match than the
+		// currently complete part. Hold must keep that context too.
+		if m.lineLocal && (!m.leftContext || window == 0) {
 			if mt, ok := m.Find(buf, &State{}, Limits{}); ok {
 				return bytes.LastIndexByte(buf[:mt.Start], '\n') + 1
 			}
@@ -245,7 +239,7 @@ func (m *Matcher) holdPart(buf []byte, window int) int {
 
 // Reset forgets all progress; call it after the buffer was consumed.
 func (s *State) Reset() {
-	s.from, s.reqFrom, s.echoLen, s.batch = 0, 0, 0, nil
+	s.from, s.reqFrom, s.echoLen = 0, 0, 0
 	for i := range s.parts {
 		s.parts[i].Reset()
 	}
@@ -334,48 +328,6 @@ func regexpMatch(loc []int, start int) Match {
 		}
 	}
 	return Match{Start: loc[0], End: loc[1], Groups: loc}
-}
-
-// A regexp that uses ^ or a word boundary must see the real window
-// start. FindAll preserves this context and the regexp's Longest mode.
-// Keep the remaining matches only until the input changes or is consumed.
-type regexpBatch struct {
-	start, end int
-	limit      int
-	matches    [][]int
-}
-
-func (m *Matcher) nextRegexp(buf []byte, st *State, lim Limits) (Match, bool) {
-	end := len(buf)
-	if !lim.Final {
-		end = completeUTF8(buf)
-	}
-	start := min(end, windowStart(0, len(buf), lim.Window))
-	b := st.batch
-	if b == nil || b.start != start || b.end != end {
-		b = &regexpBatch{start: start, end: end, limit: 8}
-		st.batch = b
-	}
-	for {
-		for len(b.matches) > 0 {
-			loc := b.matches[0]
-			if loc[0]+start >= lim.After {
-				return regexpMatch(slices.Clone(loc), start), true
-			}
-			b.matches = b.matches[1:]
-		}
-		// Most previews stop after one or two hits. Avoid materializing
-		// every possible capture before a case limit or handler can stop us.
-		if b.limit == 0 {
-			return Match{}, false
-		}
-		b.matches = m.re.FindAllSubmatchIndex(buf[start:end], b.limit)
-		if len(b.matches) < b.limit {
-			b.limit = 0
-		} else {
-			b.limit *= 2
-		}
-	}
 }
 
 func (m *Matcher) findAll(buf []byte, st *State, lim Limits) (Match, bool) {

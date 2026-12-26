@@ -65,8 +65,14 @@ func TestInteract_MatchOptions(t *testing.T) {
 				return expect.Return, nil
 			}
 		}
-		err := s.Interact(t.Context(), in, io.Discard, expect.WithInteractOutputCases(cases...),
-			expect.WithInteractMatchOptions(expect.WithSearchWindow(3), expect.WithMatchOrder(expect.Declaration)))
+		cases[1].Sessions = []*expect.Session{s}
+		match := []expect.MatchOption{expect.WithSearchWindow(3), expect.WithMatchOrder(expect.Declaration)}
+		outputCases := expect.WithInteractOutputCases(cases...)
+		opts := expect.WithInteractMatchOptions(match...)
+		clear(cases[1].Sessions)
+		clear(cases)
+		clear(match)
+		err := s.Interact(t.Context(), in, io.Discard, outputCases, opts)
 		if err != nil || hit != "declared first" {
 			t.Fatalf("matched %q, err=%v", hit, err)
 		}
@@ -76,8 +82,10 @@ func TestInteract_MatchOptions(t *testing.T) {
 func TestInteract_RejectsEmptyInputMatch(t *testing.T) {
 	t.Parallel()
 	s, _ := pipe(t)
-	c := expect.Case{Pattern: expect.MustCompile(`\b`)}
-	err := s.Interact(t.Context(), io.NopCloser(strings.NewReader("key")), io.Discard, expect.WithInteractInputCases(c))
+	cases := []expect.Case{{Pattern: expect.MustCompile(`\b`)}}
+	opt := expect.WithInteractInputCases(cases...)
+	clear(cases)
+	err := s.Interact(t.Context(), io.NopCloser(strings.NewReader("key")), io.Discard, opt)
 	if !errors.Is(err, expect.ErrEmptyMatch) {
 		t.Fatalf("zero-width input match: %v", err)
 	}
@@ -386,20 +394,55 @@ func TestInteract_EchoRedactsMatchedPart(t *testing.T) {
 
 func TestInteract_EchoLineRulePastReturn(t *testing.T) {
 	t.Parallel()
-	s, _ := pipe(t)
-	if err := s.RedactPattern(regexp.MustCompile(`^field (\w+) END ok$`)); err != nil {
-		t.Fatal(err)
+	const macro = "field fixture END"
+	for _, tt := range []struct {
+		name string
+		in   io.Reader
+		wait bool
+		want string
+	}{
+		{name: "complete line", in: strings.NewReader(macro + " ok\n"), want: "field " + expect.Mask + " END"},
+		{
+			name: "unread suffix",
+			in:   io.MultiReader(strings.NewReader(macro), strings.NewReader(" ok\n")),
+			want: "field " + expect.Mask,
+		},
+		{name: "clean EOF", in: strings.NewReader(macro), wait: true, want: macro},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := pipe(t)
+			if err := s.RedactPattern(regexp.MustCompile(`^field (\w+) END ok$`)); err != nil {
+				t.Fatal(err)
+			}
+			c := lit("macro", macro)
+			if tt.wait {
+				c.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+					return expect.Continue, nil
+				}
+			}
+			var out strings.Builder
+			err := s.Interact(
+				t.Context(),
+				io.NopCloser(tt.in),
+				&out,
+				expect.WithInteractEcho(true),
+				expect.WithInteractInputCases(c),
+			)
+			if err != nil || out.String() != tt.want {
+				t.Fatalf("echoed %q, want %q, err=%v", out.String(), tt.want, err)
+			}
+		})
 	}
-	in := io.NopCloser(strings.NewReader("field fixture END ok\n"))
-	var out strings.Builder
-	err := s.Interact(
-		t.Context(),
-		in,
-		&out,
-		expect.WithInteractEcho(true),
-		expect.WithInteractInputCases(lit("macro", "field fixture END")),
-	)
-	if err != nil || out.String() != "field "+expect.Mask+" END" {
-		t.Fatalf("echoed %q, err=%v", out.String(), err)
+}
+
+func TestInteract_RejectsLocalFullBuffer(t *testing.T) {
+	t.Parallel()
+	s, _ := pipe(t)
+	input := strings.NewReader("unread")
+	closeErr := errors.New("unexpected input close")
+	err := s.Interact(t.Context(), failingInputClose{input, closeErr}, io.Discard, expect.WithInteractInputCases(expect.Case{Pattern: expect.FullBuffer()}))
+	if _, ok := errors.AsType[*expect.ConfigError](err); !ok || errors.Is(err, closeErr) || input.Len() != len("unread") {
+		t.Fatalf("input remaining %d, err %v", input.Len(), err)
 	}
 }

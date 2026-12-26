@@ -4,6 +4,76 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-25
+
+### Breaking changes
+
+- Applications own recording. Removed `record`, `WithRecorder`,
+  `WithoutRecording`, `WithWindow`, `Session.Transcript` and the cast
+  replay helpers. Sessions ignore `EXPECT_RECORD*` and perform no
+  transcript file I/O. See the [migration notes](docs/adr/0002-application-recording.md).
+
+### Added
+
+- `WithTap` delivers redacted bytes in conversation order. `WithRedaction`
+  installs literal secrets and line rules before the first read.
+- `WithKeepaliveReplies()` preserves all input after an idle send, including
+  asynchronous notifications and prompt echoes.
+- `make stress` exercises concurrent sessions, loopback TCP and in-memory replay. Native
+  macOS and Windows CI jobs gate the source archive.
+
+### Fixed
+
+- Invalid character set implementations fail before transport I/O or
+  cannot send partial commands. Sparse decoded output releases oversized
+  backing arrays. Interrupted terminal sequences resume at the next escape.
+- Closing a group member cancels an active handler on another member.
+  Pause and Resume report ErrClosed after a background wait finishes.
+- Interact and Relay finalize redacted output after handler errors without
+  retrying failed writes. Final Relay writes use the route's callback guard.
+- Borrowed regular expressions retain capture offsets, POSIX and Longest
+  semantics across greedy previews on the supported Go versions.
+- Windows console resizing checks handle lifetime during shutdown.
+- Session setup now precedes child execution.
+  Unix Console coordinates Start, TTY and Close, and terminal controls
+  keep the descriptor alive during each operation.
+- Keepalive preserves input queued during write preparation, including
+  notices exceeding the pending buffer limit.
+- Incomplete lines at a read failure receive conservative redaction in
+  tap output, scan traces, Interact and Relay.
+- Relay retains possible earlier matches of All in a sliding window.
+  Go expressions compiled by expect keep assertion context across greedy
+  previews. Optional POSIX repeats no longer defeat the prefilter.
+  Repeated Fold calls preserve compilation errors.
+- Invalid transport counts fail the operation. An impossible write count
+  retires the session and preserves the count from earlier chunks.
+  Repeated empty reads stop with io.ErrNoProgress. Interact rejects
+  FullBuffer for operator input before taking ownership.
+- Interact masks an incomplete line of operator echo when a macro or the
+  peer ends the interaction before a redaction rule can see its suffix.
+- Unix cooked callbacks have exclusive use of terminal input, including
+  handlers installed through session rules. InteractTerminal preserves
+  the borrowed file's original blocking mode and keeps the file alive.
+  Child processes no longer inherit the duplicate terminal descriptor.
+- When a handler returns an error, the wait reports the unconsumed input
+  in `Result.Before` and retains the output already collected.
+- Drain returns matched text and collected output for rules, and counts
+  the tail discarded at quiet or EOF against WithOutputLimit.
+- A Poll timeout handler can continue matching the original snapshot.
+  Poll dispatches its timeout only once.
+- Group and Relay stop waiting for a keepalive when an earlier member
+  closes during admission. Group also checks for closed members before
+  matching another member in the next round.
+- Options copy their slice arguments at creation, so callers can reuse
+  those slices without changing subsequent sessions or waits.
+
+### Changed
+
+- Session rules are published as a single immutable snapshot. Reusing a
+  `WithRules` option no longer copies its cases on every wait.
+- Settle cases share an incremental search for the last line. WithOutput
+  builds the returned string without copying the collected response again.
+
 ## [0.8.0] - 2026-12-25
 
 ### Added

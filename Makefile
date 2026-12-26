@@ -7,7 +7,7 @@ CHECK_EXTRA := modverify cross fuzz bench example
 # Bounded fuzz budgets; every failure is fatal.
 FUZZ_EXECUTIONS ?= 100000x
 
-.PHONY: modverify cross fuzz bench example
+.PHONY: modverify cross fuzz bench example stress
 
 modverify:
 	$(GO) mod verify
@@ -30,4 +30,12 @@ bench:
 	$(GO) test -run '^$$' -bench . -benchmem -benchtime=3x ./...
 
 example:
-	EXPECT_RECORD=off $(GO) run ./examples/dialogue
+	$(GO) run ./examples/dialogue
+
+# Repeat ownership transfers, interruption and in-memory replay under
+# both serial and concurrent scheduling. TCP tests use only loopback.
+STRESS_COUNT ?= 20
+stress:
+	$(GO) test -tags=integration -race -shuffle=on -cpu=1,4 -count=$(STRESS_COUNT) -timeout=5m \
+		-run '^Test(TCP_|Background_|Group_|Keepalive|ForwardingReceivers_|Relay_|Receivers_|Session_(Close|SendJoins|CanceledWrite|FailedDeadline|TruncatedLine)|Replay_ConcurrentSessions|Console_ConcurrentClose|Tap_|Matcher_BorrowedPreview)' \
+		. ./internal/scan ./expecttest ./spawn

@@ -14,10 +14,10 @@ const (
 	ioctlSetTermios = unix.TCSETS
 )
 
-// sendBreak asserts a break with TCSBRK; Linux chooses its duration
+// Break asserts a break with TCSBRK; Linux chooses its duration
 // (0.25 to 0.5 s), so d only delays the return.
-func sendBreak(ctx context.Context, fd int, d time.Duration) error {
-	if err := unix.IoctlSetInt(fd, unix.TCSBRK, 0); err != nil {
+func (t *terminal) Break(ctx context.Context, d time.Duration) error {
+	if err := t.control(func(fd int) error { return unix.IoctlSetInt(fd, unix.TCSBRK, 0) }); err != nil {
 		return err
 	}
 	return sleep(ctx, d)

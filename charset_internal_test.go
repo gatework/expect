@@ -6,9 +6,71 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/text/encoding/japanese"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 )
+
+func TestStreamDecoder_CompactSparseOutput(t *testing.T) {
+	t.Parallel()
+	// Repeated ISO-2022-JP shifts produce no text. A one-byte inbox
+	// entry must not retain the full decoding scratch space.
+	d := newStreamDecoder(japanese.ISO2022JP)
+	src := append(bytes.Repeat([]byte("\x1b(B"), (readSize-1)/3), 'x')
+	got, err := d.decode(src, false)
+	if err != nil || string(got) != "x" || cap(got) > 16 {
+		t.Fatalf("decoded %d bytes with capacity %d, err %v", len(got), cap(got), err)
+	}
+}
+
+type faultyDecoder struct {
+	transform.NopResetter
+	dst, src int
+	err      error
+}
+
+func (d faultyDecoder) Transform(dst, _ []byte, _ bool) (int, int, error) {
+	if len(dst) > readAhead {
+		return 0, 0, errors.New("unbounded decoder growth")
+	}
+	return d.dst, d.src, d.err
+}
+
+func TestStreamDecoder_InvalidCounts(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("private decoder error")
+	for _, codec := range []faultyDecoder{
+		{dst: -1, err: cause},
+		{dst: 100, err: transform.ErrShortDst},
+		{src: -1, err: transform.ErrShortSrc},
+		{src: 100, err: cause},
+		{src: 1}, // success despite an unconsumed suffix
+	} {
+		d := &streamDecoder{t: codec}
+		got, err := d.decode([]byte("in"), false)
+		if len(got) != 0 || !errors.Is(err, errTransformCount) || strings.Contains(err.Error(), "private") {
+			t.Fatalf("invalid decoder result accepted or exposed: %d bytes, %v", len(got), err)
+		}
+		if codec.err != nil && !errors.Is(err, codec.err) {
+			t.Fatal("lost decoder cause")
+		}
+	}
+}
+
+func TestStreamDecoder_Limits(t *testing.T) {
+	t.Parallel()
+	dst := &streamDecoder{t: faultyDecoder{err: transform.ErrShortDst}}
+	if _, err := dst.decode([]byte("x"), false); !errors.Is(err, transform.ErrShortDst) {
+		t.Fatalf("output limit: %v", err)
+	}
+	src := &streamDecoder{t: faultyDecoder{err: transform.ErrShortSrc}}
+	if _, err := src.decode(make([]byte, readSize), false); err != nil {
+		t.Fatalf("one read of carry: %v", err)
+	}
+	if _, err := src.decode([]byte("x"), false); !errors.Is(err, transform.ErrShortSrc) {
+		t.Fatalf("carry limit: %v", err)
+	}
+}
 
 type expandingDecoder struct {
 	transform.NopResetter

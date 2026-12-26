@@ -1,5 +1,5 @@
 // Command dialogue logs in to a simulated router and answers a
-// confirmation. The example disables session recording.
+// confirmation.
 package main
 
 import (
@@ -26,7 +26,7 @@ func run() error {
 	defer local.Close()
 	go router(remote)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	s, err := expect.NewSession(local, expect.WithLineEnding("\r"), expect.WithLabel("lab-router"), expect.WithLogger(logger), expect.WithoutRecording())
+	s, err := expect.NewSession(local, expect.WithLineEnding("\r"), expect.WithLabel("lab-router"), expect.WithLogger(logger))
 	if err != nil {
 		return err
 	}

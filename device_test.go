@@ -2,10 +2,10 @@ package expect_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
-	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -14,25 +14,20 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"github.com/gatework/expect"
-	"github.com/gatework/expect/record"
 )
 
 // TestTerminalFilter_HuaweiPager plays a Huawei-style pager that erases
 // itself with cursor-left after the answer, and a colored prompt.
 func TestTerminalFilter_HuaweiPager(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	c := record.DefaultConfig()
-	c.Dir = dir
-	rec, err := record.New(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, p := pipe(t, expect.WithTerminalFilter(), expect.WithRecorder(rec))
-	p.say("display interface brief\r\nGE0/0/1 up\r\n  ---- More ----")
+	var tap memoryTap
+	s, p := pipe(t, expect.WithTerminalFilter(), expect.WithTap(&tap))
+	const first = "display interface brief\r\nGE0/0/1 up\r\n  ---- More ----"
+	const second = "\x1b[42D                                          \x1b[42DGE0/0/2 down\r\n\x1b[1;32m<HUAWEI>\x1b[0m"
+	p.say(first)
 	go func() {
 		p.hear(" ")
-		p.say("\x1b[42D                                          \x1b[42DGE0/0/2 down\r\n\x1b[1;32m<HUAWEI>\x1b[0m")
+		p.say(second)
 	}()
 	r, err := s.Expect(t.Context(), []expect.Case{
 		{Name: "more", Pattern: expect.Literal("---- More ----"), Omit: true, Handler: expect.ReplyThenContinue(" ")},
@@ -44,22 +39,11 @@ func TestTerminalFilter_HuaweiPager(t *testing.T) {
 	if want := "display interface brief\r\nGE0/0/1 up\r\n  GE0/0/2 down\r\n"; r.Output != want || r.Match != "<HUAWEI>" {
 		t.Fatalf("output %q match %q, want %q", r.Output, r.Match, want)
 	}
-	paths := s.Transcript()
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var castPath string
-	for _, p := range paths {
-		if strings.HasSuffix(p, ".cast") {
-			castPath = p
-		}
-	}
-	cast, err := os.ReadFile(castPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(cast), `\u001b[42D`) {
-		t.Fatalf("transcript lost the raw control sequences: %s", cast)
+	if got := tap.received.String(); got != first+second || tap.sent.String() != " " {
+		t.Fatalf("tap received %q, sent %q", got, tap.sent.String())
 	}
 }
 
@@ -155,7 +139,7 @@ func TestTerminalFilter_BufferLimitCountsRawInput(t *testing.T) {
 
 // TestCharset_GB18030 plays a device that speaks GB18030: a Chinese
 // confirmation split inside a character is matched and answered, Chinese
-// text is sent encoded, and the transcript reads as UTF-8.
+// text is sent encoded, and the tap sees UTF-8 in both directions.
 func TestCharset_GB18030(t *testing.T) {
 	t.Parallel()
 	gb := func(s string) []byte {
@@ -165,13 +149,8 @@ func TestCharset_GB18030(t *testing.T) {
 		}
 		return b
 	}
-	c := record.DefaultConfig()
-	c.Dir = t.TempDir()
-	rec, err := record.New(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, p := pipe(t, expect.WithCharset(simplifiedchinese.GB18030), expect.WithRecorder(rec))
+	var tap memoryTap
+	s, p := pipe(t, expect.WithCharset(simplifiedchinese.GB18030), expect.WithTap(&tap))
 	question := gb("确认清除接口配置吗？[Y/N]:")
 	go func() {
 		_, _ = p.conn.Write(question[:3]) // splits the second character
@@ -191,16 +170,14 @@ func TestCharset_GB18030(t *testing.T) {
 	if _, err := s.Exchange(t.Context(), "description 上联核心", []expect.Case{{Pattern: expect.Literal("<H3C>")}}); err != nil {
 		t.Fatal(err)
 	}
-	paths := s.Transcript()
-	_ = s.Close()
-	for _, path := range paths {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(b), "清除接口配置吗") || !strings.Contains(string(b), "上联核心") {
-			t.Fatalf("%s does not read as UTF-8: %q", path, b)
-		}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tap.received.String(), "确认清除接口配置吗？[Y/N]:\r\n成功\r\n<H3C><H3C>"; got != want {
+		t.Fatalf("tap received %q, want %q", got, want)
+	}
+	if got, want := tap.sent.String(), "Y\ndescription 上联核心\n"; got != want {
+		t.Fatalf("tap sent %q, want %q", got, want)
 	}
 }
 
@@ -213,7 +190,7 @@ func TestCharset_Unencodable(t *testing.T) {
 	local, remote := net.Pipe()
 	defer local.Close()
 	defer remote.Close()
-	if _, err := expect.NewSession(local, expect.WithoutRecording(), expect.WithCharset(nil)); !errors.As(err, new(*expect.ConfigError)) {
+	if _, err := expect.NewSession(local, expect.WithCharset(nil)); !errors.As(err, new(*expect.ConfigError)) {
 		t.Fatalf("nil charset: %v", err)
 	}
 }
@@ -466,6 +443,62 @@ func TestEchoWait_Synchronizes(t *testing.T) {
 			t.Fatalf("zero wait: %v", err)
 		}
 	})
+}
+
+func TestDrain_Output(t *testing.T) {
+	t.Parallel()
+	stop := errors.New("stop")
+	keepGoing := func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		return expect.Continue, nil
+	}
+	fail := func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		return expect.Return, stop
+	}
+	for _, tt := range []struct {
+		name                           string
+		handler                        expect.Handler
+		limit                          int
+		eof                            bool
+		err                            error
+		before, match, output, pending string
+	}{
+		{"returning rule", nil, 0, false, nil, "abc", "#", "abc#", "tail"},
+		{"failed handler", fail, 0, false, stop, "tail", "", "abc#", "tail"},
+		{"rule crosses limit", keepGoing, 2, false, expect.ErrOutputLimit, "tail", "", "ab", "tail"},
+		{"quiet", keepGoing, 0, false, nil, "tail", "", "abc#tail", ""},
+		{"end of input", keepGoing, 8, true, io.EOF, "tail", "", "abc#tail", ""},
+		{"tail crosses limit", keepGoing, 6, false, expect.ErrOutputLimit, "", "", "abc#ta", ""},
+		{"tail crosses limit at EOF", keepGoing, 6, true, expect.ErrOutputLimit, "", "", "abc#ta", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				p.say("abc#tail")
+				synctest.Wait()
+				if tt.eof {
+					_ = p.conn.Close()
+					<-s.Done()
+				}
+				rule := lit("prompt", "#")
+				rule.Handler = tt.handler
+				opt := expect.WithOutput()
+				if tt.limit > 0 {
+					opt = expect.WithOutputLimit(tt.limit)
+				}
+				r, err := s.Drain(t.Context(), time.Second, expect.WithRules(rule), opt)
+				if tt.eof && !errors.Is(err, io.EOF) {
+					t.Fatalf("lost end of input: %v", err)
+				}
+				if !errors.Is(err, tt.err) || r.Before != tt.before || r.Match != tt.match || r.Output != tt.output {
+					t.Fatalf("before %q, match %q, output %q, err %v", r.Before, r.Match, r.Output, err)
+				}
+				if next, _ := s.Poll(t.Context(), nil); next.Before != tt.pending {
+					t.Fatalf("pending %q, want %q", next.Before, tt.pending)
+				}
+			})
+		})
+	}
 }
 
 func TestDrain_OverflowAtEOF(t *testing.T) {

@@ -31,7 +31,7 @@ type Resizer interface {
 
 // Resize tells the peer the window is now cols wide and rows high, so a
 // device wraps lines and redraws long commands for the operator's
-// terminal, and records the change in the transcript. It fails with
+// terminal. It fails with
 // ErrResizeUnsupported when the transport is not a Resizer.
 func (s *Session) Resize(rows, cols int) error {
 	if rows <= 0 || cols <= 0 {
@@ -44,16 +44,7 @@ func (s *Session) Resize(rows, cols int) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	if err := r.SetSize(rows, cols); err != nil {
-		return streamFailure("resize", err)
-	}
-	s.diagMu.Lock()
-	err := s.tr.Resize(cols, rows)
-	s.diagMu.Unlock()
-	if err != nil {
-		s.startClose(err)
-	}
-	return err
+	return streamFailure("resize", r.SetSize(rows, cols))
 }
 
 type writeDeadliner interface {
@@ -126,7 +117,8 @@ func (s *Session) SendBreak(ctx context.Context, d time.Duration) error {
 	ctx, cancel := s.scoped(ctx)
 	defer cancel()
 	err := s.closedErr(streamFailure("send break", b.Break(ctx, d)))
-	return s.complete(ctx, Event{Op: OpBreak, Duration: d}, err)
+	s.emit(ctx, Event{Op: OpBreak, Duration: d, Err: classify(err)})
+	return err
 }
 
 func (s *Session) acquireWriter(ctx context.Context) error {
@@ -171,9 +163,8 @@ func (s *Session) sendLocked(ctx context.Context, p []byte, o sendOptions) (int,
 	if err != nil {
 		return 0, err
 	}
-	// The transcript keeps the UTF-8 text, so it reads and redacts alike
-	// whatever the device charset.
-	if err := s.record(s.txFilter, p); err != nil {
+	// Tap the original text so both directions use the same charset.
+	if err := s.copyToTap(s.txFilter, p); err != nil {
 		s.startClose(err)
 		return 0, err
 	}
@@ -195,7 +186,9 @@ func (s *Session) finishSend(ctx context.Context, start time.Time, n int, err er
 		defer close(reported)
 		s.closeAfter(err, reported)
 	}
-	return s.complete(ctx, ev, err)
+	ev.Err = classify(err)
+	s.emit(ctx, ev)
+	return err
 }
 
 func (s *Session) writePaced(ctx context.Context, p []byte, o sendOptions, start time.Time) (int, error) {
@@ -276,7 +269,7 @@ func (s *Session) writeAll(ctx context.Context, p []byte, prior int, beforeWrite
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
-	// Encoding, recording and installing a deadline can take time.
+	// Encoding, notifying a tap and installing a deadline can take time.
 	// Recheck cancellation before admitting this chunk to the transport.
 	if err := s.writeContextErr(ctx); err != nil {
 		if dl != nil {
@@ -303,6 +296,10 @@ func (s *Session) writeTransport(ctx context.Context, p []byte, prior int, dl wr
 		stop = context.AfterFunc(ctx, func() { interrupted <- s.interruptWrite(dl) })
 	}
 	n, err := s.t.Write(p)
+	if n < 0 || n > len(p) {
+		// Only earlier chunks have a trustworthy count.
+		n, err = 0, errors.Join(errors.New("expect: invalid write count"), err)
+	}
 	if stop != nil && !stop() {
 		if interruptErr := <-interrupted; interruptErr != nil {
 			err = errors.Join(err, interruptErr)
