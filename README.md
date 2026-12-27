@@ -1,6 +1,6 @@
 # expect
 
-Go 1.26+ stream engine for network devices and interactive peers.
+Go 1.27+ stream engine for network devices and interactive peers.
 Wait for prompts, answer questions and pass input between receivers
 without losing buffered data or replaying writes.
 It is the stream layer under [net-connector](https://github.com/gatework/net-connector).
