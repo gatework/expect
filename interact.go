@@ -162,10 +162,10 @@ func (it *interaction) remoteStep(ctx context.Context) (bool, error) {
 	if done, err := it.waiter.scanForwarded(ctx, &it.forwarded, nil); done {
 		return true, err
 	}
-	if !it.o.outputForward && len(s.rx) > s.o.bufferLimit {
+	if !it.o.outputForward && len(s.rx) > it.l.limit() {
 		return true, ErrBufferLimit
 	}
-	if win := min(outputWindow, s.o.bufferLimit); it.o.outputForward && len(s.rx) > win {
+	if win := min(outputWindow, it.l.limit()); it.o.outputForward && len(s.rx) > win {
 		n := len(s.rx) - win
 		it.member.trim(n)
 		it.forwarded -= n

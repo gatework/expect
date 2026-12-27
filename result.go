@@ -1,6 +1,9 @@
 package expect
 
-import "fmt"
+import (
+	"fmt"
+	"log/slog"
+)
 
 // RuleScope tells which case group produced a result.
 type RuleScope string
@@ -38,7 +41,7 @@ func (m MatchSource) String() string {
 // unmatched.
 type Capture struct {
 	Name       string
-	Text       string
+	Text       string `json:"-" yaml:"-"`
 	Start, End int
 	Matched    bool
 }
@@ -49,8 +52,14 @@ func (c Capture) String() string { return "expect.Capture(" + c.Name + ")" }
 // GoString is String.
 func (c Capture) GoString() string { return c.String() }
 
+// LogValue omits captured text, offsets and the pattern's group name.
+func (c Capture) LogValue() slog.Value {
+	return slog.GroupValue(slog.Bool("matched", c.Matched))
+}
+
 // Result is a detached snapshot of the bytes a wait consumed: Before the
 // match and the Match itself. On failure, Before holds the pending input
+// (unless omitted by WithPendingLimit)
 // and CaseIndex is -1. Fields hold raw, unredacted bytes; formatting
 // prints metadata only.
 type Result struct {
@@ -72,11 +81,11 @@ type Result struct {
 	RuleIndex int
 	// Start and End delimit Match within Buffer().
 	Start, End    int
-	Before, Match string
+	Before, Match string `json:"-" yaml:"-"`
 	// Output is set with WithOutput (always by Exchange): every byte the
 	// wait consumed, in order, across the cases that continued.
-	Output   string
-	Captures []Capture
+	Output   string    `json:"-" yaml:"-"`
+	Captures []Capture `json:"-" yaml:"-"`
 }
 
 // Buffer returns Before followed by Match.
@@ -113,6 +122,12 @@ func (r Result) String() string {
 
 // GoString is String.
 func (r Result) GoString() string { return r.String() }
+
+// LogValue reports only the operation outcome, without text or byte counts.
+func (r Result) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("source", r.Source.String()), slog.String("scope", string(r.Scope)),
+		slog.Int("case", r.CaseIndex), slog.Int("rule", r.RuleIndex), slog.Bool("sent", r.Sent))
+}
 
 // failed returns a result for a wait that ended without match.
 func failed(session string, pending []byte) Result {

@@ -1,0 +1,12 @@
+[
+  {"input":"xabcdx","patterns":["abc","bcd"],"want":"x{}x"},
+  {"input":"xabcdx","patterns":["bcd","abc","abc"],"want":"x{}x"},
+  {"input":"abcdefg","patterns":["abc","cde","efg"],"want":"{}"},
+  {"input":"aaaaa!","patterns":["aaa"],"want":"{}!"},
+  {"input":"ababab!","patterns":["ab"],"want":"{}!"},
+  {"input":"id abcdef; abc!","patterns":["abc","abcdef","bc"],"want":"id {}; {}!"},
+  {"input":"前缀密钥令牌后缀","patterns":["密钥令","令牌"],"want":"前缀{}后缀"},
+  {"input":"abcd!","patterns":["abcd","REDACTED","**"],"want":"{}!"},
+  {"input":"x\u0000abc!","patterns":["\u0000ab","abc"],"want":"x{}!"},
+  {"input":"untouched","patterns":[],"want":"untouched"}
+]

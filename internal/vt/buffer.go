@@ -41,12 +41,18 @@ func (b *Buffer) Append(p []byte) bool {
 	return b.filter.append(&b.text, p, &b.spans, start)
 }
 
+// SourceLen returns how many raw bytes a prefix in the given view spans.
+func (b *Buffer) SourceLen(n int, raw bool) int {
+	if n > 0 && b.terminal && !raw {
+		return int(b.spans.through(n) - b.wireStart)
+	}
+	return n
+}
+
 // Consume advances by n bytes in the selected view and returns the last
 // raw byte consumed. A text match advances through its last source byte.
 func (b *Buffer) Consume(n int, raw bool) byte {
-	if b.terminal && !raw {
-		n = int(b.spans.through(n) - b.wireStart)
-	}
+	n = b.SourceLen(n, raw)
 	last := b.raw.bytes()[n-1]
 	b.raw.consume(n)
 	if b.terminal {

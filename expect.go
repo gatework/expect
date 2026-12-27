@@ -2,7 +2,6 @@ package expect
 
 import (
 	"context"
-	"errors"
 	"time"
 )
 
@@ -16,7 +15,8 @@ import (
 // EOF or FullBuffer case turns the corresponding failure into a match.
 //
 // On failure the Result has CaseIndex -1 and Before holds the pending
-// input, which stays buffered. Errors: ErrTimeout, ErrIdleTimeout,
+// input, which stays buffered. WithPendingLimit omits oversized input.
+// Errors: ErrTimeout, ErrIdleTimeout,
 // ErrBufferLimit, ErrClosed, ErrBusy, a CaseLimitError, the context's
 // error, the read error (io.EOF at a clean end), or a handler's error.
 func (s *Session) Expect(ctx context.Context, cases []Case, opts ...MatchOption) (Result, error) {
@@ -55,7 +55,7 @@ func (s *Session) receiveCases(ctx context.Context, op Operation, cases []Case, 
 //
 // It always collects Result.Output (see WithOutput): the answered
 // confirmations, pagers and the returning case, in order. On failure the
-// unconsumed input is in Before.
+// unconsumed input is in Before unless it exceeded WithPendingLimit.
 func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts ...MatchOption) (result Result, err error) {
 	o, err := s.prepare(cases, opts)
 	if err != nil {
@@ -68,6 +68,7 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	defer l.release()
 	ctx, cancel := s.scoped(ctx)
 	defer cancel()
+	l.pendingLimit = o.pendingLimit
 	// A queued writer can still generate replies. Discard only after
 	// acquiring the writer and completing all fallible preparation.
 	var stale int
@@ -76,7 +77,7 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	if o.echo && line != "" {
 		echo, err = echoPattern(line)
 		if err != nil {
-			return failed(s.id, s.rx), err
+			return l.failed(), err
 		}
 		beforeWrite = func() error { stale = l.discard(); return nil }
 	}
@@ -88,11 +89,11 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 		result.Written, result.Sent = written, sendErr == nil
 	}()
 	if sendErr != nil {
-		return failed(s.id, s.rx), sendErr
+		return l.failed(), sendErr
 	}
 	if !echo.IsZero() {
 		if err := l.syncEcho(ctx, echo, stale, o); err != nil {
-			return failed(s.id, s.rx), err
+			return l.failed(), err
 		}
 	}
 	o.output = true
@@ -110,7 +111,11 @@ func (l *lease) wait(ctx context.Context, op Operation, cases []Case, o matchOpt
 	w := newWaiter(o, l.wake, m)
 	w.noWait = op == OpPoll
 	_, r, err := w.wait(ctx)
-	if err != nil && !(w.noWait && errors.Is(err, ErrTimeout)) {
+	if w.pollMiss {
+		l.s.emit(ctx, Event{Op: op, CaseIndex: -1, Duration: time.Since(start), PollMiss: true})
+		return r, err
+	}
+	if err != nil {
 		m.waitFailed(ctx, op, o, err)
 	}
 	l.s.emitWait(ctx, op, r, start, err)

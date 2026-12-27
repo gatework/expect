@@ -2,7 +2,10 @@ package redact
 
 import (
 	"bytes"
+	_ "embed"
+	"encoding/json"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -173,5 +176,32 @@ func TestFilter_FirstRuleMidLine(t *testing.T) {
 				t.Fatalf("redacted lines = %q", got)
 			}
 		})
+	}
+}
+
+// Keep byte-identical literal vectors in expect/internal/redact and netops/secret.
+// Each module tests independently, without a cross-module dependency.
+//
+//go:embed testdata/literal.json
+var literalVectors []byte
+
+func TestLiteralVectors(t *testing.T) {
+	t.Parallel()
+	var vectors []struct {
+		Input    string
+		Patterns []string
+		Want     string
+	}
+	if err := json.Unmarshal(literalVectors, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range vectors {
+
+		want := strings.ReplaceAll(v.Want, "{}", Mask)
+		for split := range len(v.Input) + 1 {
+			if got := stream(filter(t, v.Patterns...), v.Input[:split], v.Input[split:]); got != want {
+				t.Fatalf("vector %d, split %d: got %q, want %q", i, split, got, want)
+			}
+		}
 	}
 }

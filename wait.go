@@ -25,6 +25,7 @@ type waiter struct {
 	due        time.Time   // when settle is armed for
 	drainQuiet bool        // the idle timer ended the wait
 	inputEnd   bool        // an unmatched terminal read error ended the wait
+	pollMiss   bool        // snapshot exhausted, distinct from a handler error
 	noWait     bool        // Poll scans one input snapshot without waiting
 	control    <-chan waitControl
 }
@@ -84,6 +85,7 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 			case !w.noWait:
 				out = w.await(ctx)
 			case pollExpired:
+				w.pollMiss = true
 				m := w.members[0]
 				return m, m.pending(), ErrTimeout
 			default:
@@ -230,7 +232,10 @@ func (w *waiter) stepMember(ctx context.Context, m *member) outcome {
 	m.settling = nil
 	m.trace(ctx, nil)
 	s := m.s
-	if w.o.stream != nil && len(s.rx) >= min(streamWindow, s.o.bufferLimit) {
+	if w.o.pendingLimit > 0 && m.l.overLimit() {
+		return m.failure(ErrBufferLimit)
+	}
+	if w.o.stream != nil && len(s.rx) >= min(streamWindow, m.l.limit()) {
 		return w.streamOut(ctx, m)
 	}
 	if e := m.inputEvent(); e != nil {
@@ -337,13 +342,14 @@ func (w *waiter) timeout(ctx context.Context) outcome {
 		}
 	}
 	m := w.members[0]
+	w.pollMiss = w.noWait
 	return m.failure(ErrTimeout)
 }
 
 // streamOut hands the older half of the pending window to the streaming
 // fallback.
 func (w *waiter) streamOut(ctx context.Context, m *member) outcome {
-	n := max(1, min(streamWindow, m.s.o.bufferLimit)/2)
+	n := max(1, min(streamWindow, m.l.limit())/2)
 	r := failed(m.s.id, nil)
 	r.Match, r.Scope, r.Start, r.End = string(m.s.rx[:n]), ScopeStream, 0, n
 	m.l.consume(n)

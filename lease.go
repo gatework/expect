@@ -14,6 +14,7 @@ type lease struct {
 	// keepaliveDone is set only for a keepalive lease and closed on release.
 	keepaliveDone chan struct{}
 	discarded     int
+	pendingLimit  int // optional per-wait ceiling, owned by the receiver
 	held          bool
 	draining      bool // discard only input arriving after a keepalive send
 	raw           bool // original bytes for Interact and Relay
@@ -51,6 +52,7 @@ func (l *lease) tryClaim() admission {
 	case s.receiver.keepaliveDone != nil:
 		return admission{retry: s.receiver.keepaliveDone}
 	default:
+		s.life.busy.Add(1)
 		return admission{err: ErrBusy}
 	}
 }
@@ -170,9 +172,25 @@ func (l *lease) pull() bool {
 	return true
 }
 
+func (l *lease) limit() int {
+	if l.pendingLimit > 0 {
+		return min(l.pendingLimit, l.s.o.bufferLimit)
+	}
+	return l.s.o.bufferLimit
+}
+
+// Avoid duplicating an oversized pending buffer on failure. Legacy waits
+// without a per-wait ceiling still return a snapshot of the unread input.
+func (l *lease) failed() Result {
+	if l.pendingLimit > 0 && l.overLimit() {
+		return failed(l.s.id, nil)
+	}
+	return failed(l.s.id, l.s.rx)
+}
+
 // Draining bypasses pending input. Its limit still applies to the next receiver.
 func (l *lease) overLimit() bool {
-	return !l.draining && l.s.pending.Len() > l.s.o.bufferLimit
+	return !l.draining && l.s.pending.Len() > l.limit()
 }
 
 // consume drops the first n pending bytes from the lease's view.

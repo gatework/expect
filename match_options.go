@@ -27,18 +27,19 @@ const (
 type MatchOption func(*matchOptions) error
 
 type matchOptions struct {
-	timeout    time.Duration
-	timeoutSet bool
-	idle       time.Duration
-	order      MatchOrder
-	rules      []Case
-	stream     Handler
-	window     int
-	output     bool
-	outLimit   int
-	echo       bool
-	echoWait   time.Duration
-	emptyInput bool
+	timeout      time.Duration
+	timeoutSet   bool
+	idle         time.Duration
+	order        MatchOrder
+	rules        []Case
+	stream       Handler
+	window       int
+	output       bool
+	outLimit     int
+	pendingLimit int
+	echo         bool
+	echoWait     time.Duration
+	emptyInput   bool
 }
 
 // WithTimeout sets the relative timer of the wait, which includes handler
@@ -131,6 +132,23 @@ func WithSearchWindow(n int) MatchOption {
 func WithOutput() MatchOption {
 	return func(o *matchOptions) error {
 		o.output = true
+		return nil
+	}
+}
+
+// WithPendingLimit bounds pending input for this wait, in bytes after
+// decoding but before terminal filtering. A positive n tightens the session
+// limit, zero keeps the session policy. Exchange applies the bound to both
+// echo synchronization and the response. Input after an accepted match in
+// the same read belongs to the next scan. If no match fits, ErrBufferLimit
+// leaves input pending without copying the oversized buffer into Before.
+// This does not bound transport read-ahead or cumulative output.
+func WithPendingLimit(n int) MatchOption {
+	return func(o *matchOptions) error {
+		if n < 0 {
+			return configError("pending limit", "negative")
+		}
+		o.pendingLimit = n
 		return nil
 	}
 }
