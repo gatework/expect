@@ -67,7 +67,8 @@ func (s *Session) Drain(ctx context.Context, quiet time.Duration, opts ...MatchO
 // even if WithEcho was supplied.
 //
 // The same check applies when a handler uses its callback context to
-// send bytes to its own session, including slow, paced and NUL writes.
+// send bytes to its own session, including slow, paced and NUL writes
+// and SendBreak requests.
 // Replies require an empty remainder and no input queued at the first
 // write. A callback cannot use that context to send a late answer.
 func WithEmptyInput() MatchOption {
@@ -179,7 +180,7 @@ func (l *lease) syncEcho(ctx context.Context, p Pattern, stale int, o matchOptio
 func (l *lease) awaitEcho(ctx context.Context, p Pattern, o matchOptions) (int, error) {
 	// The response search window can exclude the entire command when
 	// the peer returns the echo and response in a single read.
-	eo := matchOptions{timeout: o.timeout, idle: o.idle}
+	eo := matchOptions{timeout: o.timeout, idle: o.idle, pendingLimit: o.pendingLimit}
 	if o.echoWait > 0 {
 		eo.timeout, eo.idle = o.echoWait, 0
 		if o.timeout > 0 {

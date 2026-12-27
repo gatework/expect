@@ -131,9 +131,12 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 	return s, nil
 }
 
-// A transport may end its goroutine in Close. Keep that exit outside
-// OnceValue so every closer can join the pump and get the same safe result.
-func closeStream(t io.Closer) (err error) {
+func closeStream(t io.Closer) error { return transportCall(t.Close) }
+
+// Isolate infrequent transport controls, including Close. A callback may
+// use Goexit, which recover alone cannot contain. Always join its goroutine
+// before returning control or releasing the writer.
+func transportCall(call func() error) (err error) {
 	done := make(chan struct{})
 	go func() {
 		returned := false
@@ -143,7 +146,7 @@ func closeStream(t io.Closer) (err error) {
 			}
 			close(done)
 		}()
-		err = t.Close()
+		err = call()
 		returned = true
 	}()
 	<-done

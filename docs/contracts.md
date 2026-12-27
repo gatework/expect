@@ -50,6 +50,8 @@
 
 - 使用 `WithEmptyInput()` 时，`Exchange` 在等待其他写入完成后、进入传输前检查待处理输入。已有输入时返回 `ErrPendingInput`，保留输入且本次写入为零字节，即使同时设置了 `WithEcho`（`TestExchange_PendingInputAtAdmission`）。
 - 启用该选项后，匹配处理器以回调上下文向原会话发送字节时，会在首个分片进入传输前检查剩余数据和排队输入。处理器返回后应答权限失效，设置新超时也不能续用。拒绝应答时，已发的命令仍保留发送回执（`TestEmptyInputProtectsHandlerReplies`、`TestEmptyInputExpiresAfterHandler`、`TestEmptyInputChecksFirstPacedByte`、`TestExchange_ReplyAdmissionPreservesReceipt`）。
+- `SendBreak` 遵守相同的应答有效期。拿到写锁后，调用传输前再次检查取消状态和收件队列。过期、排队时收到新输入或已取消都会保留未读输入，禁止发送中断（`TestBreakRequiresCurrentReply`）。
+- `Resize` 和 `SendBreak` 在独立 goroutine 中同步调用可选传输能力。普通 I/O 错误可用 `errors.Is` 追溯。回调 panic 或调用 Goexit 时，`errors.AsType[*expect.CallbackError]` 返回稳定类别，会话退役，传输只关闭一次。调用方应检查返回值，禁止自动重试（`TestControlFaults`、`TestCloseJoinsControlFault`）。
 - 未启用 `WithEmptyInput()` 时，`WithEcho` 和 `WithEchoWait` 在写入准入时清理旧输入，排队期间取消会保留待处理输入。响应搜索窗口不限制命令回显。回显可跨块、跨行、跨 UTF-8 字符边界（`TestExchange_EchoDuringWriterQueue`、`TestExchange_EchoCanceledBeforeWrite`、`TestExchange_EchoOutsideSearchWindow`、`FuzzEchoChunks`）。
 - 分字节发送部分成功后，Pacer 异常退出会退役会话并保留已写字节数（`TestSession_PacerAbortsPartialWrite`）。
 - TCP 对端关闭写方向后，仍可匹配剩余输入并回写。写入受阻时取消会退役会话，返回的字节数与统计一致（`make stress` 在本机回环地址运行 `TestTCP_HalfClose`、`TestTCP_CancelBlockedWrite`）。
@@ -103,3 +105,9 @@
 - 会话选项校验失败或准备期间上下文取消时，`spawn.Start` 不执行目标程序（`TestStart_ValidatesSessionBeforeExec`、`TestStart_CanceledDuringSetup`）。
 - Unix 的 `Console` 序列化从端交接与关闭。终端控制操作在文件描述符有效期间执行（`TestConsole_ConcurrentClose`）。
 - Windows 终端随会话关闭，此后调整窗口返回 `ErrClosed`。原生验收入口为 `TestConPTY_CloseAndResize`，需要 Windows 运行环境。
+
+## 交互预算与诊断
+
+- `WithPendingLimit(n)` 取正数时，与会话上限取较小值，零保留会话策略。回显与响应按解码后、终端过滤前的输入分别计算。一次读取中，匹配结束后的字节留给下一次扫描。普通等待超限时先于 `FullBuffer` 和流式回退返回 `ErrBufferLimit`，保留输入并省略超限的 `Before`。该选项不限制读泵预取。累计输出仍受 `WithOutputLimit` 控制。
+- `Poll` 扫描完毕没有匹配时保留 `ErrTimeout` 返回值。事件为 `PollMiss=true`、`Err=ClassNone`，计入 `Stats.Waits` 和 `PollMisses`。处理器返回的 `ErrTimeout` 计入失败和超时。接收租约冲突在等待开始前计入 `Busy`，输入、输出和命中次数越界计入 `Limits`。请求方取消计入 `Cancellations`，截止时间与空闲、相对超时计入 `Timeouts`。
+- `Result.Before/Match/Output/Captures`、`Capture.Text`、带原因的错误的 `Cause` 默认不参加 JSON 和 YAML 编码。日志使用 `slog.LogValuer` 摘要，应用仍须为会话和规则选用公开标签。原始字段和 `errors.Is/As` 对进程内调用方保持可用。

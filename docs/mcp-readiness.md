@@ -18,7 +18,11 @@
 
 同步观察者的 panic 由每次调用分别隔离，后续观察者仍能收到事件。观察者调用 `runtime.Goexit` 会终止当前 goroutine，后台等待仍能完成，保活会交还接收租约。发生这种情况后保活不会自动重启，应用应让观察者正常返回。
 
-启用脱敏后，Debug 日志不再输出单次发送的字节数。进程内 `Observer`、`Stats` 和关闭汇总保留准确计数，上层服务须按用途筛选可发布字段。
+启用脱敏后，Debug 日志省略单次发送字节数，关闭汇总也省略收发总字节数。进程内 `Observer` 和 `Stats` 仍保留准确计数。服务只发布经过筛选的字段。
+
+同一次 `Exchange` 的回显和响应分别受 `WithPendingLimit` 约束。触发 `ErrBufferLimit` 后，输入留在会话里，失败结果省略超限的 `Before`。控制层应关闭失去同步的会话，避免重发已进入传输的命令。请求的累计输出仍用 `WithOutputLimit` 限制。
+
+默认 JSON 和 YAML 编码会跳过原始字节、捕获组和错误原因，结构化日志仅提供摘要。调用方仍可读取结果原文，必须另行控制应用日志、录制和工具响应。
 
 ## 缺口与验收
 
@@ -39,3 +43,6 @@ golangci-lint run -j 1 ./...
 | 外部接收器异常及首包脱敏 | `TestTap_AbortedCallback`、`TestTap_FirstRead` |
 | 观察者异常与后台租约释放 | `TestObserverPanicIsolated`、`TestObserverExitReleasesWorkers` |
 | 调试日志隐藏发送长度、保留本地计数 | `TestRedactionHidesLoggedSendSizeOnly` |
+| 原文和错误原因的嵌套序列化 | `TestNestedPayloadBoundaries` |
+| 回显、无提示符、控制序列、读取预取 | `TestPendingLimitExchange`、`TestPendingLimitReadAhead` |
+| 轮询未命中与处理器错误分开计数 | `TestWaitStats` |

@@ -47,6 +47,7 @@ prompt := expect.Case{Name: "prompt", Pattern: expect.Line("router#"), Omit: tru
 	Settle: 100 * time.Millisecond} // a prompt-like string cut at a read is not the prompt
 r, err := s.Exchange(ctx, "show version", []expect.Case{pager, prompt},
 	expect.WithEchoWait(2*time.Second), // answers stay with their command
+	expect.WithPendingLimit(1<<20),     // bound each pending echo or response prefix
 	expect.WithOutputLimit(64<<20))     // r.Output: the command's output, pagers omitted
 ```
 
@@ -69,6 +70,19 @@ They still describe the original command.
 
 When a wait fails, the logger reports the cases, pending size and time
 since the last input. `WithMatchTrace(n)` adds a redacted tail.
+
+A positive `WithPendingLimit(n)` tightens the session limit. It counts
+decoded bytes before terminal filtering, including controls. It does not
+change transport read-ahead. If the peer sends too much without a match,
+`ErrBufferLimit` leaves the input in the session and omits the oversized
+`Before` copy. Retire a session when synchronization is uncertain.
+Use `WithOutputLimit` separately for cumulative output.
+
+`Result` and `Capture` retain unredacted data in memory. Default JSON and
+YAML encoding excludes that data and error causes. Log only metadata,
+use non-sensitive labels, and explicitly select any exported fields.
+`Poll` still returns `ErrTimeout` on a miss. Check `Event.PollMiss` or
+`Stats.PollMisses` to distinguish it from a handler error.
 
 ## Application-owned recording
 
@@ -111,7 +125,7 @@ for the next receiver. They count towards the usual buffer limit.
 | Device text | `WithTerminalFilter`, `WithCharset`, `WithRemoveNulls`, `WithStripParity` |
 | Events | `EOF`, `Timeout`, `Default`, `FullBuffer` |
 | Reuse rules | `WithBefore`, `WithAfter`, `WithRules`, `SetRules` |
-| Bound a wait | `WithTimeout`, `WithIdleTimeout`, `Case.Limit`, `WithSearchWindow` |
+| Bound a wait | `WithTimeout`, `WithIdleTimeout`, `Case.Limit`, `WithSearchWindow`, `WithPendingLimit` |
 | Large output | `WithStreamingFallback`, `WithBufferLimit` |
 | Send | `Send`, `SendLine`, `SendSlow`, `SendPaced`, `SendNull`, `SendBreak` |
 | Observe | `WithLogger`, `WithObserver`, `WithMatchTrace`, `WithTap`, `WithRedaction`, `Session.Stats` |

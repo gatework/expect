@@ -22,13 +22,18 @@ const (
 // Stats is a snapshot of a session's activity, for pools that evict idle
 // sessions and for troubleshooting.
 type Stats struct {
-	Opened       time.Time
-	LastReceived time.Time // zero before any input
-	LastSent     time.Time // zero before any send
-	Received     int64     // bytes, after charset decoding
-	Sent         int64     // bytes written to the transport
-	Waits        int64     // completed waits of every receiver
-	Failures     int64     // waits and sends that ended with an error
+	Opened        time.Time
+	LastReceived  time.Time // zero before any input
+	LastSent      time.Time // zero before any send
+	Received      int64     // bytes, after charset decoding
+	Sent          int64     // bytes written to the transport
+	Waits         int64     // completed waits of every receiver
+	Failures      int64     // failed waits and sends, excluding empty polls
+	PollMisses    int64     // Poll snapshots exhausted without a match
+	Timeouts      int64     // wait, idle and deadline expirations
+	Cancellations int64     // canceled waits and sends
+	Busy          int64     // receive lease conflicts, before a wait starts
+	Limits        int64     // input, output and case limit errors
 }
 
 // Idle returns how long the session has neither received nor sent, as of
@@ -55,6 +60,11 @@ type lifecycle struct {
 	txBytes       atomic.Int64
 	waits         atomic.Int64
 	failures      atomic.Int64
+	pollMisses    atomic.Int64
+	timeouts      atomic.Int64
+	cancellations atomic.Int64
+	busy          atomic.Int64
+	limits        atomic.Int64
 	keepaliveDone chan struct{} // nil when keepalive is disabled
 }
 
@@ -87,6 +97,8 @@ func (s *Session) Stats() Stats {
 	return Stats{
 		Opened: l.opened, LastReceived: unixTime(l.lastRx.Load()), LastSent: unixTime(l.lastTx.Load()),
 		Received: l.rxBytes.Load(), Sent: l.txBytes.Load(), Waits: l.waits.Load(), Failures: l.failures.Load(),
+		PollMisses: l.pollMisses.Load(), Timeouts: l.timeouts.Load(), Cancellations: l.cancellations.Load(),
+		Busy: l.busy.Load(), Limits: l.limits.Load(),
 	}
 }
 
@@ -117,8 +129,20 @@ func (s *Session) count(ev Event) {
 	if ev.Op.wait() {
 		s.life.waits.Add(1)
 	}
-	if ev.Err != ClassNone && (ev.Op.wait() || ev.Op == OpSend) {
-		s.life.failures.Add(1)
+	if ev.PollMiss {
+		s.life.pollMisses.Add(1)
+	}
+	if ev.Err == ClassNone || (!ev.Op.wait() && ev.Op != OpSend) {
+		return
+	}
+	s.life.failures.Add(1)
+	switch ev.Err { //nolint:exhaustive // only categories with dedicated counters
+	case ClassTimeout, ClassIdle, ClassDeadline:
+		s.life.timeouts.Add(1)
+	case ClassCanceled:
+		s.life.cancellations.Add(1)
+	case ClassBufferLimit, ClassOutputLimit, ClassLimit:
+		s.life.limits.Add(1)
 	}
 }
 

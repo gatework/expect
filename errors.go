@@ -3,6 +3,7 @@ package expect
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp/syntax"
 )
 
@@ -58,19 +59,24 @@ type WriteError struct {
 	// Written counts bytes confirmed by the transport. If a write
 	// reports an impossible count, only earlier chunks are counted.
 	Written int
-	Cause   error
+	Cause   error `json:"-" yaml:"-"`
 }
 
 // Error describes the failure without payload.
-func (e *WriteError) Error() string {
+func (e WriteError) Error() string {
 	return fmt.Sprintf("expect: write failed (written=%d class=%s)", e.Written, classify(e.Cause))
 }
 
 // Unwrap returns the cause.
-func (e *WriteError) Unwrap() error { return e.Cause }
+func (e WriteError) Unwrap() error { return e.Cause }
 
 // GoString omits the underlying cause, as Error does.
-func (e *WriteError) GoString() string { return e.Error() }
+func (e WriteError) GoString() string { return e.Error() }
+
+// LogValue omits application-supplied causes and payloads.
+func (e WriteError) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("kind", "write"), slog.String("class", classify(e.Cause).String()))
+}
 
 // CaseLimitError reports a case matched more often than its Limit allows.
 type CaseLimitError struct {
@@ -119,17 +125,22 @@ func transportFault(value any) *CallbackError {
 type ConfigError struct {
 	Option string
 	Reason string
-	Cause  error
+	Cause  error `json:"-" yaml:"-"`
 }
 
 // Error names the option and the reason.
-func (e *ConfigError) Error() string { return "expect: invalid " + e.Option + ": " + e.Reason }
+func (e ConfigError) Error() string { return "expect: invalid " + e.Option + ": " + e.Reason }
 
 // Unwrap returns the cause, if any.
-func (e *ConfigError) Unwrap() error { return e.Cause }
+func (e ConfigError) Unwrap() error { return e.Cause }
 
 // GoString omits the underlying cause, as Error does.
-func (e *ConfigError) GoString() string { return e.Error() }
+func (e ConfigError) GoString() string { return e.Error() }
+
+// LogValue omits application-supplied causes and payloads.
+func (e ConfigError) LogValue() slog.Value {
+	return slog.StringValue("invalid configuration")
+}
 
 // CompileError reports a regular expression that does not compile. It
 // keeps the syntax category, never the expression.
@@ -149,19 +160,24 @@ type RouteError struct {
 	Route   int
 	Target  int
 	Written int
-	Cause   error
+	Cause   error `json:"-" yaml:"-"`
 }
 
 // Error identifies the route and target without payload.
-func (e *RouteError) Error() string {
+func (e RouteError) Error() string {
 	return fmt.Sprintf("expect: relay route %d target %d failed (written=%d class=%s)", e.Route, e.Target, e.Written, classify(e.Cause))
 }
 
 // Unwrap returns the cause.
-func (e *RouteError) Unwrap() error { return e.Cause }
+func (e RouteError) Unwrap() error { return e.Cause }
 
 // GoString omits the underlying cause, as Error does.
-func (e *RouteError) GoString() string { return e.Error() }
+func (e RouteError) GoString() string { return e.Error() }
+
+// LogValue omits application-supplied causes and payloads.
+func (e RouteError) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("kind", "route"), slog.Int("route", e.Route), slog.Int("target", e.Target), slog.String("class", classify(e.Cause).String()))
+}
 
 func configError(option, reason string) error { return &ConfigError{Option: option, Reason: reason} }
 

@@ -1,9 +1,13 @@
 package expect_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -87,5 +91,44 @@ func TestErrors_PrivateTransport(t *testing.T) {
 		if !errors.Is(failure, cause) || strings.Contains(fmt.Sprintf("%v %+v %#v", failure, failure, failure), cause.Error()) {
 			t.Errorf("%s: missing or exposed cause: %v", op, failure)
 		}
+	}
+}
+
+func TestNestedPayloadBoundaries(t *testing.T) {
+	t.Parallel()
+	const marker = "private-payload"
+	cause := privateIOError(marker)
+	capture := expect.Capture{Text: marker, Matched: true}
+	result := expect.Result{Before: marker, Match: marker, Output: marker, Captures: []expect.Capture{capture}}
+	var logs bytes.Buffer
+	for _, v := range []any{
+		result, capture,
+		&expect.WriteError{Cause: cause}, &expect.RouteError{Cause: cause}, &expect.ConfigError{Cause: cause},
+		expect.WriteError{Cause: cause}, expect.RouteError{Cause: cause}, expect.ConfigError{Cause: cause},
+	} {
+		nested := struct{ Items []any }{[]any{v}}
+		encoded, err := json.Marshal(nested)
+		if err != nil || bytes.Contains(encoded, []byte(marker)) {
+			t.Fatalf("nested JSON leaked %T or failed: %v", v, err)
+		}
+		for _, h := range []slog.Handler{slog.NewJSONHandler(&logs, nil), slog.NewTextHandler(&logs, nil)} {
+			logs.Reset()
+			slog.New(h).LogAttrs(t.Context(), slog.LevelInfo, "wait", slog.Any("direct", v), slog.Any("nested", nested))
+			if strings.Contains(logs.String(), marker) {
+				t.Fatalf("slog exposed %T", v)
+			}
+		}
+		typ := reflect.Indirect(reflect.ValueOf(v)).Type()
+		for _, field := range reflect.VisibleFields(typ) {
+			switch field.Name {
+			case "Before", "Match", "Output", "Captures", "Text", "Cause":
+				if field.Tag.Get("json") != "-" || field.Tag.Get("yaml") != "-" {
+					t.Fatalf("unsafe encoding tag on %s.%s", typ, field.Name)
+				}
+			}
+		}
+	}
+	if result.Captures[0].Text != marker || result.Buffer() != marker+marker {
+		t.Fatal("in-process data was redacted")
 	}
 }

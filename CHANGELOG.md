@@ -4,6 +4,22 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-26
+
+- `WithPendingLimit` bounds the raw input prefix per wait. Echo and response
+  matching enforce it independently. Oversized input stays available without
+  being copied into the error result.
+- Default JSON and YAML encoding omits device text, captures and wrapped
+  causes. Use explicit application fields when exporting selected data.
+  Structured logs use metadata summaries.
+- An exhausted `Poll` still returns `ErrTimeout`. It now emits a successful
+  `PollMiss` event and increments `Stats.PollMisses` instead of failures.
+  Output overflow and pending input have distinct error classes.
+- Recheck cancellation and reply ownership before sending a break. Handle
+  transport control and close faults through the session lifecycle.
+- Protect sensitive exchanges across fragmented echoes, interruption and
+  recording callbacks. Review [the session contracts](docs/contracts.md).
+
 ## [0.11.0] - 2026-12-26
 
 - Set the module baseline to Go 1.27.0 and test with the latest Go 1.27 patch release.

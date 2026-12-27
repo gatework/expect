@@ -48,19 +48,21 @@ type ErrorClass string
 
 // Error classes.
 const (
-	ClassNone        ErrorClass = ""
-	ClassTimeout     ErrorClass = "timeout"
-	ClassIdle        ErrorClass = "idle_timeout"
-	ClassCanceled    ErrorClass = "canceled"
-	ClassDeadline    ErrorClass = "deadline"
-	ClassClosed      ErrorClass = "closed"
-	ClassEOF         ErrorClass = "eof"
-	ClassBufferLimit ErrorClass = "buffer_limit"
-	ClassBusy        ErrorClass = "busy"
-	ClassPattern     ErrorClass = "pattern"
-	ClassLimit       ErrorClass = "case_limit"
-	ClassWrite       ErrorClass = "write"
-	ClassOther       ErrorClass = "other"
+	ClassNone         ErrorClass = ""
+	ClassTimeout      ErrorClass = "timeout"
+	ClassIdle         ErrorClass = "idle_timeout"
+	ClassCanceled     ErrorClass = "canceled"
+	ClassDeadline     ErrorClass = "deadline"
+	ClassClosed       ErrorClass = "closed"
+	ClassEOF          ErrorClass = "eof"
+	ClassBufferLimit  ErrorClass = "buffer_limit"
+	ClassOutputLimit  ErrorClass = "output_limit"
+	ClassPendingInput ErrorClass = "pending_input"
+	ClassBusy         ErrorClass = "busy"
+	ClassPattern      ErrorClass = "pattern"
+	ClassLimit        ErrorClass = "case_limit"
+	ClassWrite        ErrorClass = "write"
+	ClassOther        ErrorClass = "other"
 )
 
 // String returns the class name.
@@ -78,6 +80,9 @@ type Event struct {
 	Bytes     int
 	Duration  time.Duration
 	Err       ErrorClass
+	// PollMiss means a snapshot had no match. Poll returns ErrTimeout for
+	// compatibility, but the event is successful and Err is ClassNone.
+	PollMiss bool
 }
 
 // Observer receives events synchronously on the goroutine that completed
@@ -125,6 +130,9 @@ func (s *Session) logEvent(ctx context.Context, ev Event) {
 	if ev.Duration > 0 {
 		attrs = append(attrs, slog.Duration("duration", ev.Duration))
 	}
+	if ev.PollMiss {
+		attrs = append(attrs, slog.Bool("poll_miss", true))
+	}
 	if ev.Err != ClassNone {
 		attrs = append(attrs, slog.String("err_class", string(ev.Err)))
 	}
@@ -152,9 +160,13 @@ func classify(err error) ErrorClass {
 		return ClassClosed
 	case cleanEOF(err):
 		return ClassEOF
-	case errors.Is(err, ErrBufferLimit), errors.Is(err, ErrOutputLimit):
+	case errors.Is(err, ErrOutputLimit):
+		return ClassOutputLimit
+	case errors.Is(err, ErrBufferLimit):
 		return ClassBufferLimit
-	case errors.Is(err, ErrBusy), errors.Is(err, ErrPendingInput):
+	case errors.Is(err, ErrPendingInput):
+		return ClassPendingInput
+	case errors.Is(err, ErrBusy):
 		return ClassBusy
 	case errors.Is(err, ErrInvalidPattern), errors.Is(err, ErrEmptyMatch):
 		return ClassPattern

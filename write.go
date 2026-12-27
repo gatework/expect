@@ -44,7 +44,16 @@ func (s *Session) Resize(rows, cols int) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	return streamFailure("resize", r.SetSize(rows, cols))
+	return s.control("resize", func() error { return r.SetSize(rows, cols) })
+}
+
+func (s *Session) control(op string, call func() error) error {
+	err := transportCall(call)
+	if fault, ok := errors.AsType[*CallbackError](err); ok {
+		s.startClose(fault)
+		return fault
+	}
+	return streamFailure(op, err)
 }
 
 type writeDeadliner interface {
@@ -102,6 +111,7 @@ func (s *Session) SendNull(ctx context.Context, count int) (int, error) {
 
 // SendBreak asks the transport to send a break of duration d. It fails
 // with ErrBreakUnsupported when the transport is not a Breaker.
+// Breaks issued by a handler obey the same WithEmptyInput gate as Send.
 func (s *Session) SendBreak(ctx context.Context, d time.Duration) error {
 	b, ok := s.t.(Breaker)
 	if !ok {
@@ -116,7 +126,16 @@ func (s *Session) SendBreak(ctx context.Context, d time.Duration) error {
 	}
 	ctx, cancel := s.scoped(ctx)
 	defer cancel()
-	err := s.closedErr(streamFailure("send break", b.Break(ctx, d)))
+	err := s.closedErr(s.control("send break", func() error {
+		// Recheck after the callback goroutine has actually been scheduled.
+		if err := s.writeContextErr(ctx); err != nil {
+			return err
+		}
+		if err := s.checkReply(ctx); err != nil {
+			return err
+		}
+		return b.Break(ctx, d)
+	}))
 	s.emit(ctx, Event{Op: OpBreak, Duration: d, Err: classify(err)})
 	return err
 }

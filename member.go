@@ -77,6 +77,7 @@ func newEntries(cases []Case, scope RuleScope, s *Session) []entry {
 }
 
 func newMember(l *lease, cases []Case, o matchOptions) *member {
+	l.pendingLimit = o.pendingLimit
 	return &member{
 		l: l, s: l.s, rewrites: l.s.rewrites,
 		cases:        newEntries(cases, ScopeCase, l.s),
@@ -107,6 +108,11 @@ func (m *member) fire(ctx context.Context, e *entry, mt scan.Match) outcome {
 func (m *member) admitText(e *entry, mt scan.Match) error {
 	if mt.End == mt.Start {
 		return ErrEmptyMatch
+	}
+	// A whole read may contain both the match and later input. Charge only
+	// the raw prefix including controls hidden by terminal filtering.
+	if m.l.pendingLimit > 0 && m.l.overLimit() && m.s.pending.SourceLen(mt.End, m.l.raw) > m.l.limit() {
+		return ErrBufferLimit
 	}
 	return m.admit(e)
 }
@@ -419,7 +425,7 @@ func (m *member) pending() Result {
 	if !m.l.held || m.l.draining {
 		return failed(m.s.id, nil)
 	}
-	return failed(m.s.id, m.s.rx)
+	return m.l.failed()
 }
 
 // result shares collected text with the returning result. Give handlers

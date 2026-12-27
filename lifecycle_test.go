@@ -69,7 +69,7 @@ func TestSession_Stats(t *testing.T) {
 	}
 	_, _ = s.Poll(t.Context(), []expect.Case{lit("none", "none")})
 	st := s.Stats()
-	if st.Received != 3 || st.Sent != 2 || st.Waits != 2 || st.Failures != 1 || st.LastReceived.IsZero() || st.LastSent.IsZero() {
+	if st.Received != 3 || st.Sent != 2 || st.Waits != 2 || st.Failures != 0 || st.PollMisses != 1 || st.LastReceived.IsZero() || st.LastSent.IsZero() {
 		t.Fatalf("stats %+v", st)
 	}
 	if idle := st.Idle(st.LastSent); idle != 0 {
