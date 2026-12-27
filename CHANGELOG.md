@@ -4,6 +4,10 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
+- Set the module baseline to Go 1.27.0 and test with the latest Go 1.27 patch release.
+
 ## [0.10.2] - 2026-12-26
 
 - Handle panics and `runtime.Goexit` in transport reads, writes, write deadline changes and close calls. Report `CallbackError` without exposing the panic value. Repeated closes return the same result.
