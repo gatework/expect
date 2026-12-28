@@ -1,6 +1,6 @@
 # expect 开发说明
 
-遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.3.0/STANDARD.md)；提交前运行 `make check`。
+遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.4.0/STANDARD.md)；提交前运行 `make check`。
 
 expect 是网络设备自动交互的流引擎：会话、匹配、应答与脱敏。它是 net-connector 的底层依赖，取代冻结的 `../go-expect`（只作行为参考，不复制代码）。设计见 [docs/design.md](docs/design.md)，行为契约见 [docs/contracts.md](docs/contracts.md)，重写决策见 [docs/adr/0001-expect-rewrite.md](docs/adr/0001-expect-rewrite.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 

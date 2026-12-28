@@ -4,6 +4,10 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-27
+
+- Adopt go-standards v1.4.0 module metadata and architecture checks. Terminal behavior and public APIs remain unchanged.
+
 ## [0.12.0] - 2026-12-26
 
 - `WithPendingLimit` bounds the raw input prefix per wait. Echo and response
