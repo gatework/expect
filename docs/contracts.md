@@ -52,6 +52,7 @@
 - 启用该选项后，匹配处理器以回调上下文向原会话发送字节时，会在首个分片进入传输前检查剩余数据和排队输入。处理器返回后应答权限失效，设置新超时也不能续用。拒绝应答时，已发的命令仍保留发送回执（`TestEmptyInputProtectsHandlerReplies`、`TestEmptyInputExpiresAfterHandler`、`TestEmptyInputChecksFirstPacedByte`、`TestExchange_ReplyAdmissionPreservesReceipt`）。
 - `SendBreak` 遵守相同的应答有效期。拿到写锁后，调用传输前再次检查取消状态和收件队列。过期、排队时收到新输入或已取消都会保留未读输入，禁止发送中断（`TestBreakRequiresCurrentReply`）。
 - `Resize` 和 `SendBreak` 在独立 goroutine 中同步调用可选传输能力。普通 I/O 错误可用 `errors.Is` 追溯。回调 panic 或调用 Goexit 时，`errors.AsType[*expect.CallbackError]` 返回稳定类别，会话退役，传输只关闭一次。调用方应检查返回值，禁止自动重试（`TestControlFaults`、`TestCloseJoinsControlFault`）。
+- `WithEcho` 与 `WithEchoWait` 同时传入时，以最后一个选项为准。严格模式缺少回显时保留待匹配输入和写入回执（`TestExchangeEchoOptionOrder`）。
 - 未启用 `WithEmptyInput()` 时，`WithEcho` 和 `WithEchoWait` 在写入准入时清理旧输入，排队期间取消会保留待处理输入。响应搜索窗口不限制命令回显。回显可跨块、跨行、跨 UTF-8 字符边界（`TestExchange_EchoDuringWriterQueue`、`TestExchange_EchoCanceledBeforeWrite`、`TestExchange_EchoOutsideSearchWindow`、`FuzzEchoChunks`）。
 - 分字节发送部分成功后，Pacer 异常退出会退役会话并保留已写字节数（`TestSession_PacerAbortsPartialWrite`）。
 - TCP 对端关闭写方向后，仍可匹配剩余输入并回写。写入受阻时取消会退役会话，返回的字节数与统计一致（`make stress` 在本机回环地址运行 `TestTCP_HalfClose`、`TestTCP_CancelBlockedWrite`）。

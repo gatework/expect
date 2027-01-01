@@ -103,3 +103,28 @@ func FuzzFilterChunks(f *testing.F) {
 		}
 	})
 }
+
+func TestBufferPlainThenRedraw(t *testing.T) {
+	t.Parallel()
+	b := NewBuffer(true)
+	b.Append([]byte("old\nport甲"))
+	b.Consume(4, false)
+	if len(b.text.data) != 0 || len(b.spans.v) != 0 {
+		t.Fatal("plain input duplicated")
+	}
+	if !b.Append([]byte("\b\x1b[32m乙#")) || string(b.Bytes(false)) != "port乙#" {
+		t.Fatalf("redraw: %q", b.Bytes(false))
+	}
+	if b.SourceLen(len("port乙"), false) != len("port甲\b\x1b[32m乙") {
+		t.Fatal("lost source offsets after redraw")
+	}
+	b.Consume(len("port乙"), false)
+	if string(b.Bytes(true)) != "#" {
+		t.Fatal("lost raw suffix")
+	}
+	b.Consume(1, true)
+	b.Append([]byte("next"))
+	if b.split || string(b.Bytes(false)) != "next" {
+		t.Fatal("plain view did not resume")
+	}
+}

@@ -4,6 +4,11 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.12.2] - 2027-01-01
+
+- Honor the last echo option in Exchange. A required echo after an optional one now fails with ErrNoEcho when the device only returns a prompt.
+- Avoid a second buffer and offset map for plain terminal output. Preserve raw bytes and source offsets when a later chunk edits the line.
+
 ## [0.12.1] - 2026-12-27
 
 - Adopt go-standards v1.4.0 module metadata and architecture checks. Terminal behavior and public APIs remain unchanged.

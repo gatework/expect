@@ -10,6 +10,7 @@ type Buffer struct {
 	spans     retainedSpans
 	wireStart uint64
 	terminal  bool
+	split     bool // raw and visible bytes need separate storage
 }
 
 // NewBuffer returns an empty buffer with optional terminal filtering.
@@ -17,7 +18,7 @@ func NewBuffer(terminal bool) Buffer { return Buffer{terminal: terminal} }
 
 // Bytes returns the requested view until the next change to the buffer.
 func (b *Buffer) Bytes(raw bool) []byte {
-	if b.terminal && !raw {
+	if b.split && !raw {
 		return b.text.bytes()
 	}
 	return b.raw.bytes()
@@ -38,12 +39,23 @@ func (b *Buffer) Append(p []byte) bool {
 	if !b.terminal {
 		return false
 	}
+	// Plain CLI output needs neither a second copy nor an offset map.
+	// A later erase can still reach into the unconsumed prefix.
+	if !b.split {
+		if groundRun(p) == len(p) {
+			return false
+		}
+		b.split = true
+		prefix := b.raw.bytes()[:b.Len()-len(p)]
+		out := sink{window: &b.text, spans: &b.spans}
+		out.write(prefix, b.wireStart)
+	}
 	return b.filter.append(&b.text, p, &b.spans, start)
 }
 
 // SourceLen returns how many raw bytes a prefix in the given view spans.
 func (b *Buffer) SourceLen(n int, raw bool) int {
-	if n > 0 && b.terminal && !raw {
+	if n > 0 && b.split && !raw {
 		return int(b.spans.through(n) - b.wireStart)
 	}
 	return n
@@ -55,9 +67,13 @@ func (b *Buffer) Consume(n int, raw bool) byte {
 	n = b.SourceLen(n, raw)
 	last := b.raw.bytes()[n-1]
 	b.raw.consume(n)
-	if b.terminal {
+	if b.split {
 		b.wireStart += uint64(n)
 		b.text.consume(b.spans.dropBefore(b.wireStart))
+		// A raw receiver may leave the parser halfway through an escape.
+		if b.Len() == 0 && b.filter.st == ground {
+			b.split = false
+		}
 	}
 	return last
 }
