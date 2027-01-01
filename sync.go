@@ -118,9 +118,10 @@ func (s *Session) checkReply(ctx context.Context) error {
 // WithTerminalFilter for devices that redraw it with control sequences.
 // A device that does not echo fails the Exchange with ErrNoEcho; do not
 // use WithEcho for lines a device does not echo, such as passwords.
+// When combined with WithEchoWait, the last echo option wins.
 func WithEcho() MatchOption {
 	return func(o *matchOptions) error {
-		o.echo = true
+		o.echo, o.echoWait = true, 0
 		return nil
 	}
 }

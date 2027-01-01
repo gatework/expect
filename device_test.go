@@ -528,3 +528,37 @@ func TestEcho_IgnoresEarlierRule(t *testing.T) {
 		t.Fatalf("after echo %+v: %v", r, err)
 	}
 }
+
+func TestExchangeEchoOptionOrder(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		first, last expect.MatchOption
+		required    bool
+	}{
+		{"required", expect.WithEchoWait(time.Millisecond), expect.WithEcho(), true},
+		{"optional", expect.WithEcho(), expect.WithEchoWait(time.Millisecond), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				go func() {
+					p.hear("show\n")
+					_, _ = io.WriteString(p.conn, "old#")
+				}()
+				r, err := s.Exchange(t.Context(), "show", []expect.Case{lit("prompt", "#")}, tc.first, tc.last, expect.WithTimeout(time.Second))
+				if !r.Sent || r.Written != len("show\n") {
+					t.Fatalf("missing write receipt: %v", err)
+				}
+				if tc.required {
+					if !errors.Is(err, expect.ErrNoEcho) || !errors.Is(err, expect.ErrTimeout) || r.Before != "old#" {
+						t.Fatalf("required echo: %v, pending %q", err, r.Before)
+					}
+				} else if err != nil || r.Output != "old#" {
+					t.Fatalf("optional echo: %v, output %q", err, r.Output)
+				}
+			})
+		})
+	}
+}
