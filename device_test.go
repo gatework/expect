@@ -562,3 +562,38 @@ func TestExchangeEchoOptionOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestSettle_SplitRuneAfterPrompt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithTerminalFilter())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.hear("show\n")
+			_, _ = io.WriteString(p.conn, "r1#\xe4")
+			time.Sleep(100 * time.Millisecond)
+			_, _ = io.WriteString(p.conn, "\xbd\xa0\r\nr1#")
+		}()
+		prompt := expect.Case{Pattern: expect.MustCompile("(?m)^r1#$"), Settle: 50 * time.Millisecond}
+		r, err := s.Exchange(t.Context(), "show", []expect.Case{prompt}, expect.WithTimeout(time.Second))
+		<-done
+		if err != nil || r.Output != "r1#你\r\nr1#" || r.Match != "r1#" {
+			t.Fatalf("premature prompt: %q, %v", r.Output, err)
+		}
+	})
+}
+
+func TestSettle_RawLiteral(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t)
+		const raw = "ready\xe9"
+		p.say(raw)
+		prompt := expect.Case{Pattern: expect.Literal(raw), Settle: 20 * time.Millisecond}
+		r, err := s.Expect(t.Context(), []expect.Case{prompt}, expect.WithTimeout(time.Second))
+		if err != nil || r.Match != raw {
+			t.Fatalf("raw prompt: %q, %v", r.Match, err)
+		}
+	})
+}

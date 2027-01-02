@@ -181,3 +181,42 @@ func TestForwardingReceivers_FlushOnFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestForwardingReceivers_PendingLimit(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"Relay", "Interact"} {
+		for _, tc := range []struct {
+			name    string
+			pattern expect.Pattern
+			wantErr error
+		}{
+			{"full", expect.FullBuffer(), expect.ErrBufferLimit},
+			{"end", expect.EOF(), expect.ErrBufferLimit},
+			{"miss", expect.Literal("missing"), expect.ErrBufferLimit},
+			{"prefix", expect.Literal("#"), nil},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					s, p := pipe(t)
+					if _, err := io.WriteString(p.conn, "abc#tail"); err != nil {
+						t.Fatal(err)
+					}
+					_ = p.conn.Close()
+					synctest.Wait()
+					err := forwardPending(t.Context(), s, io.Discard, []expect.Case{{Pattern: tc.pattern}}, name == "Relay", expect.WithPendingLimit(4))
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("forward: %v, want %v", err, tc.wantErr)
+					}
+					want := "abc#tail"
+					if tc.wantErr == nil {
+						want = "tail"
+					}
+					if r, err := s.Poll(t.Context(), []expect.Case{lit("remaining", want)}); err != nil || r.Before != "" {
+						t.Fatalf("remaining input: %+v, %v", r, err)
+					}
+				})
+			})
+		}
+	}
+}

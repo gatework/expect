@@ -603,3 +603,162 @@ func TestExchangeGuardedSessionRulePreservesTrailingInput(t *testing.T) {
 		}
 	})
 }
+
+func TestExchangeEchoDeadlines(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                       string
+		echo                       expect.MatchOption
+		input                      string
+		after, idle, timeout, want time.Duration
+		cause                      error
+	}{
+		{"silent during echo", expect.WithEchoWait(time.Minute), "", 0, time.Second, 2 * time.Minute, time.Second, expect.ErrIdleTimeout},
+		{"silent after optional miss", expect.WithEchoWait(300 * time.Millisecond), "", 0, time.Second, 0, time.Second, expect.ErrIdleTimeout},
+		{"partial input resets idle", expect.WithEchoWait(800 * time.Millisecond), "part", 500 * time.Millisecond, time.Second, 0, 1500 * time.Millisecond, expect.ErrIdleTimeout},
+		{"optional miss uses relative budget", expect.WithEchoWait(300 * time.Millisecond), "", 0, 0, time.Second, time.Second, expect.ErrTimeout},
+		{"optional miss at deadline", expect.WithEchoWait(time.Second), "part", 400 * time.Millisecond, 0, time.Second, time.Second, expect.ErrTimeout},
+		{"input after optional miss resets idle", expect.WithEchoWait(300 * time.Millisecond), "part", 800 * time.Millisecond, time.Second, 0, 1800 * time.Millisecond, expect.ErrIdleTimeout},
+		{"late required echo", expect.WithEcho(), "show", 750 * time.Millisecond, 0, time.Second, time.Second, expect.ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				go func() {
+					p.hear("show\n")
+					if tc.input != "" {
+						time.Sleep(tc.after)
+						_, _ = io.WriteString(p.conn, tc.input)
+					}
+				}()
+				start := time.Now()
+				r, err := s.Exchange(t.Context(), "show", []expect.Case{lit("prompt", "#")}, tc.echo, expect.WithIdleTimeout(tc.idle), expect.WithTimeout(tc.timeout))
+				if d := time.Since(start); !errors.Is(err, tc.cause) || d != tc.want || !r.Sent || r.Written != 5 {
+					t.Fatalf("elapsed %v, want %v, sent %t written %d, err %v", d, tc.want, r.Sent, r.Written, err)
+				}
+				if tc.input == "part" && r.Before != tc.input {
+					t.Fatalf("missing pending input %q", r.Before)
+				}
+			})
+		})
+	}
+}
+
+func TestExchangeContinueAfterEcho(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		action expect.Action
+		want   time.Duration
+	}{
+		{"reset", expect.Continue, 1750 * time.Millisecond},
+		{"keep", expect.ContinueKeepTimer, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				go func() {
+					p.hear("show\n")
+					time.Sleep(750 * time.Millisecond)
+					_, _ = io.WriteString(p.conn, "show!")
+				}()
+				page := lit("page", "!")
+				page.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) { return tc.action, nil }
+				start := time.Now()
+				r, err := s.Exchange(t.Context(), "show", []expect.Case{page}, expect.WithEcho(), expect.WithTimeout(time.Second))
+				if d := time.Since(start); !errors.Is(err, expect.ErrTimeout) || d != tc.want || r.Output != "!" {
+					t.Fatalf("elapsed %v, want %v, output %q, err %v", d, tc.want, r.Output, err)
+				}
+			})
+		})
+	}
+}
+
+func TestExchangeOptionalEchoAtEOF(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, body string
+		end        error
+		required   bool
+		wantCase   int
+	}{
+		{"prompt", "done#", io.EOF, false, 0},
+		{"tail", "done", io.EOF, false, 1},
+		{"empty", "", io.EOF, false, 1},
+		{"strict", "done#", io.EOF, true, -1},
+		{"truncated", "done#", errors.Join(io.EOF, io.ErrUnexpectedEOF), false, -1},
+		{"read timeout", "done#", expect.ErrTimeout, false, -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				in, reply := io.Pipe()
+				command, out := io.Pipe()
+				defer command.Close()
+				defer out.Close()
+				var echo expect.Event
+				s, err := expect.NewSession(inputStream{in, out}, expect.WithObserver(func(ev expect.Event) {
+					if ev.Op == expect.OpEcho {
+						echo = ev
+					}
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				go func() {
+					_, _ = io.ReadFull(command, make([]byte, len("show\n")))
+					if tt.body != "" {
+						_, _ = io.WriteString(reply, tt.body)
+					}
+					_ = reply.CloseWithError(tt.end)
+				}()
+				opt := expect.WithEchoWait(time.Second)
+				if tt.required {
+					opt = expect.WithEcho()
+				}
+				start := time.Now()
+				cases := []expect.Case{lit("prompt", "#"), {Pattern: expect.EOF()}}
+				r, err := s.Exchange(t.Context(), "show", cases, opt)
+				if !r.Sent || r.Written != len("show\n") || time.Since(start) != 0 {
+					t.Fatalf("sent=%t written=%d elapsed=%v", r.Sent, r.Written, time.Since(start))
+				}
+				if tt.wantCase < 0 {
+					if !errors.Is(err, expect.ErrNoEcho) || !errors.Is(err, tt.end) || r.Before != tt.body || r.CaseIndex != -1 {
+						t.Fatalf("lost failure or input: %+v, err=%v", r, err)
+					}
+					return
+				}
+				if err != nil || r.CaseIndex != tt.wantCase || r.Output != tt.body || echo.Err != expect.ClassEOF {
+					t.Fatalf("result=%+v echo=%v err=%v", r, echo.Err, err)
+				}
+			})
+		})
+	}
+}
+
+func TestExchangeOptionalEchoAtDeadline(t *testing.T) {
+	t.Parallel()
+	for _, delay := range []time.Duration{time.Second, 2 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				go func() {
+					p.hear("show\n")
+					p.say("ok#tail")
+				}()
+				start := time.Now()
+				r, err := s.Exchange(t.Context(), "show", []expect.Case{lit("prompt", "#")}, expect.WithEchoWait(delay), expect.WithTimeout(time.Second))
+				if d := time.Since(start); err != nil || d != time.Second || r.Output != "ok#" {
+					t.Fatalf("elapsed %v, output %q, err %v", d, r.Output, err)
+				}
+				if _, err := s.Poll(t.Context(), []expect.Case{lit("tail", "tail")}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}

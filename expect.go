@@ -43,13 +43,15 @@ func (s *Session) receiveCases(ctx context.Context, op Operation, cases []Case, 
 	defer l.release()
 	ctx, cancel := s.scoped(ctx)
 	defer cancel()
-	return l.wait(ctx, op, cases, o)
+	return l.wait(ctx, op, cases, o, waitDeadlines{})
 }
 
 // Exchange sends line followed by the line ending, then waits like
 // Expect. It takes the input before sending, so a busy session fails with
 // ErrBusy without sending anything; the relative timer starts after the
-// send. By default earlier input stays pending and is matched first.
+// send. Echo synchronization and response matching share that timer
+// and the idle deadline. By default earlier input stays pending and is
+// matched first.
 // WithEcho or WithEchoWait discards it for a nonempty line. WithEmptyInput
 // instead refuses the write when input is pending, even with echo enabled.
 //
@@ -91,24 +93,36 @@ func (s *Session) Exchange(ctx context.Context, line string, cases []Case, opts 
 	if sendErr != nil {
 		return l.failed(), sendErr
 	}
+	var deadlines waitDeadlines
 	if !echo.IsZero() {
-		if err := l.syncEcho(ctx, echo, stale, o); err != nil {
+		deadlines, err = l.syncEcho(ctx, echo, stale, o)
+		if err != nil {
 			return l.failed(), err
 		}
 	}
 	o.output = true
-	return l.wait(ctx, OpExpect, cases, o)
+	return l.wait(ctx, OpExpect, cases, o, deadlines)
+}
+
+// waitDeadlines carries the first deadlines across echo synchronization.
+// Subsequent resets still use the full durations from matchOptions.
+type waitDeadlines struct {
+	timeout, idle time.Time
+	echoMiss      bool
 }
 
 // wait runs one foreground wait on a held lease. A Poll takes a single
 // snapshot, without arming either timer.
-func (l *lease) wait(ctx context.Context, op Operation, cases []Case, o matchOptions) (Result, error) {
+func (l *lease) wait(ctx context.Context, op Operation, cases []Case, o matchOptions, deadlines waitDeadlines) (Result, error) {
 	start := time.Now()
 	if op == OpPoll {
 		o.timeout, o.idle = 0, 0
 	}
 	m := newMember(l, cases, o)
 	w := newWaiter(o, l.wake, m)
+	w.timer.inherit(deadlines.timeout)
+	w.idle.inherit(deadlines.idle)
+	w.echoMiss = deadlines.echoMiss
 	w.noWait = op == OpPoll
 	_, r, err := w.wait(ctx)
 	if w.pollMiss {

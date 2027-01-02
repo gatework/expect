@@ -122,9 +122,7 @@ func (g *Group) invoke(ctx context.Context, h Handler, s *Session, r Result) (Ac
 	act, err := h(ctx, s, r)
 	if err != nil {
 		for _, member := range g.members {
-			if member.closed.Load() {
-				return act, member.closedErr(err)
-			}
+			err = member.closedErr(err)
 		}
 	}
 	return act, err

@@ -27,6 +27,7 @@ type waiter struct {
 	inputEnd   bool        // an unmatched terminal read error ended the wait
 	pollMiss   bool        // snapshot exhausted, distinct from a handler error
 	noWait     bool        // Poll scans one input snapshot without waiting
+	echoMiss   bool        // optional echo used up the relative timer
 	control    <-chan waitControl
 }
 
@@ -52,6 +53,18 @@ func (w *waiter) wait(ctx context.Context) (*member, Result, error) {
 	return m, r, err
 }
 
+// primary attributes wait-wide failures to the first active member. If
+// every EOF handler continued, report EOF on the last one that ran.
+func (w *waiter) primary() *member {
+	for _, m := range w.members {
+		if !m.eofHandled {
+			return m
+		}
+	}
+	n := len(w.members)
+	return w.members[(w.next+n-1)%n]
+}
+
 // run waits until a case returns, an error occurs or ctx ends.
 func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 	defer w.timer.stop()
@@ -63,9 +76,15 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 		if len(w.members) == 0 {
 			return nil, failed("", nil), ErrNoSessions
 		}
+		m := w.primary()
 		if err := ctx.Err(); err != nil {
-			m := w.members[0]
 			return m, m.pending(), m.s.closedErr(err)
+		}
+		if m.eofHandled {
+			if out := w.interrupted(ctx); out.m != nil {
+				return out.m, out.r, out.err
+			}
+			return m, m.pending(), m.s.rxErr
 		}
 		// Service pending controls between matches, even with input ready
 		// for every scan.
@@ -75,7 +94,16 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 			continue
 		default:
 		}
-		out := w.readyTimeout(ctx)
+		var out outcome
+		if w.echoMiss {
+			// Only input already seen while waiting for the echo gets
+			// this chance. Do not pull another batch or restart the timer.
+			w.echoMiss = false
+			out = w.step(ctx, false)
+		}
+		if out.m == nil {
+			out = w.readyTimeout(ctx)
+		}
 		if out.m == nil {
 			out = w.step(ctx, pull)
 			pull = !w.noWait
@@ -86,7 +114,6 @@ func (w *waiter) run(ctx context.Context) (*member, Result, error) {
 				out = w.await(ctx)
 			case pollExpired:
 				w.pollMiss = true
-				m := w.members[0]
 				return m, m.pending(), ErrTimeout
 			default:
 				// A Poll has only one timeout. Its handler may replace
@@ -139,7 +166,7 @@ func (w *waiter) continueAfter(out *outcome) bool {
 // A ready match on the next member must not hide another member's Close.
 func (w *waiter) interrupted(ctx context.Context) outcome {
 	if err := ctx.Err(); err != nil {
-		m := w.members[0]
+		m := w.primary()
 		return m.failure(m.s.closedErr(err))
 	}
 	for _, m := range w.members {
@@ -158,14 +185,13 @@ func (w *waiter) idleTimeout(ctx context.Context) outcome {
 		return out
 	}
 	for _, m := range w.members {
-		if m.l.held && m.s.in.ready() {
+		if !m.eofHandled && m.l.held && m.s.in.ready() {
 			w.idle.reset()
 			return outcome{}
 		}
 	}
 	w.drainQuiet = true
-	m := w.members[0]
-	return m.failure(ErrIdleTimeout)
+	return w.primary().failure(ErrIdleTimeout)
 }
 
 // readyTimeout checks both budgets between handlers, even when buffered
@@ -199,8 +225,8 @@ func (w *waiter) step(ctx context.Context, pull bool) outcome {
 	for k := range n {
 		i := (w.next + k) % n
 		m := w.members[i]
-		if !m.l.held {
-			continue // a paused Background released its input
+		if !m.l.held || m.eofHandled {
+			continue
 		}
 		if m.s.closed.Load() {
 			return m.failure(ErrClosed)
@@ -232,14 +258,20 @@ func (w *waiter) stepMember(ctx context.Context, m *member) outcome {
 	m.settling = nil
 	m.trace(ctx, nil)
 	s := m.s
-	if w.o.pendingLimit > 0 && m.l.overLimit() {
+	if m.l.overPendingLimit() {
 		return m.failure(ErrBufferLimit)
 	}
 	if w.o.stream != nil && len(s.rx) >= min(streamWindow, m.l.limit()) {
 		return w.streamOut(ctx, m)
 	}
 	if e := m.inputEvent(); e != nil {
-		return m.fireEvent(ctx, e, true)
+		out := m.fireEvent(ctx, e, true)
+		if out.err == nil && out.act != Return && e.c.Pattern.kind != patternFullBuffer {
+			// Keep the lease until removal or the end of the wait, but
+			// let the remaining members handle input and timeouts.
+			m.eofHandled = true
+		}
+		return out
 	}
 	if m.l.overLimit() {
 		return m.failure(ErrBufferLimit)
@@ -265,12 +297,10 @@ func (w *waiter) scanForwarded(ctx context.Context, offset *int, forward func(co
 		}
 		out := w.readyTimeout(ctx)
 		if out.m == nil {
-			before := len(m.s.rx)
-			out = m.forwardStep(ctx, w.o, forward)
+			out = m.forwardStep(ctx, w.o, offset, forward)
 			if out.m == nil {
 				return false, nil
 			}
-			*offset -= before - len(m.s.rx)
 		}
 		if !w.continueAfter(&out) {
 			return true, out.err
@@ -335,15 +365,17 @@ func (w *waiter) timeout(ctx context.Context) outcome {
 		return out
 	}
 	for _, m := range w.members {
+		if m.eofHandled {
+			continue
+		}
 		m.refreshRules()
 		if e := m.event(patternTimeout, patternDefault); e != nil {
 			w.timer.reset()
 			return m.fireEvent(ctx, e, false)
 		}
 	}
-	m := w.members[0]
 	w.pollMiss = w.noWait
-	return m.failure(ErrTimeout)
+	return w.primary().failure(ErrTimeout)
 }
 
 // streamOut hands the older half of the pending window to the streaming
@@ -352,8 +384,7 @@ func (w *waiter) streamOut(ctx context.Context, m *member) outcome {
 	n := max(1, min(streamWindow, m.l.limit())/2)
 	r := failed(m.s.id, nil)
 	r.Match, r.Scope, r.Start, r.End = string(m.s.rx[:n]), ScopeStream, 0, n
-	m.l.consume(n)
-	m.reset()
+	m.trim(n)
 	act, err := m.invoke(ctx, w.o.stream, r)
 	if err != nil {
 		return m.failure(err)
@@ -407,6 +438,13 @@ func (b *budget) c() <-chan time.Time {
 		return nil
 	}
 	return b.t.C
+}
+
+func (b *budget) inherit(deadline time.Time) {
+	if b.t != nil && !deadline.IsZero() {
+		b.t.Reset(time.Until(deadline))
+		b.deadline = deadline
+	}
 }
 
 func (b *budget) reset() {

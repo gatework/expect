@@ -131,8 +131,11 @@ func WithEcho() MatchOption {
 // pending before the send is still discarded, and what arrived since is
 // kept. Use it where a device's echo is not known to match, such as a long
 // command a device redraws: synchronization then degrades to a delay of d
-// instead of a failure at the relative timeout. A missed echo is reported
-// as an OpEcho event with ClassTimeout and an Info log line.
+// instead of a failure at the relative timeout. A clean EOF also lets
+// the cases match the final input immediately. OpEcho reports a missed
+// echo as ClassTimeout or ClassEOF, with an Info log line. The delay
+// counts toward WithTimeout. If it exhausts that timer, the cases get one
+// scan of the input already buffered. An idle timeout still fails the wait.
 func WithEchoWait(d time.Duration) MatchOption {
 	return func(o *matchOptions) error {
 		if d <= 0 {
@@ -142,9 +145,6 @@ func WithEchoWait(d time.Duration) MatchOption {
 		return nil
 	}
 }
-
-// errEchoMissed reports a WithEchoWait echo that did not come in time.
-var errEchoMissed = fmt.Errorf("%w: %w", ErrNoEcho, ErrTimeout)
 
 // echoPattern matches line as a device echoes it.
 func echoPattern(line string) (Pattern, error) {
@@ -163,42 +163,50 @@ func echoPattern(line string) (Pattern, error) {
 
 // syncEcho records the entire synchronization stage, including any
 // input discarded at write admission. An optional miss keeps the input.
-func (l *lease) syncEcho(ctx context.Context, p Pattern, stale int, o matchOptions) error {
+func (l *lease) syncEcho(ctx context.Context, p Pattern, stale int, o matchOptions) (waitDeadlines, error) {
 	s := l.s
 	start := time.Now()
-	n, err := l.awaitEcho(ctx, p, o)
-	ev := Event{Op: OpEcho, Bytes: stale + n, Duration: time.Since(start), Err: classify(err)}
-	s.emit(ctx, ev)
-	if !errors.Is(err, errEchoMissed) {
-		return err
+	var deadlines waitDeadlines
+	if o.timeout > 0 {
+		deadlines.timeout = start.Add(o.timeout)
 	}
+	w := l.echoWaiter(p, o)
+	_, r, err := w.run(ctx)
+	deadlines.idle = w.idle.deadline
+	// Only our timer or clean EOF can end an optional echo early. A
+	// terminal read error may itself wrap ErrTimeout.
+	missed := o.echoWait > 0 && (w.inputEnd && cleanEOF(err) || !w.inputEnd && errors.Is(err, ErrTimeout))
+	switch {
+	case err == nil:
+		stale += len(r.Before)
+	case !missed:
+		err = fmt.Errorf("%w: %w", ErrNoEcho, err)
+	}
+	ev := Event{Op: OpEcho, Bytes: stale, Duration: time.Since(start), Err: classify(err)}
+	s.emit(ctx, ev)
+	if !missed {
+		return deadlines, err
+	}
+	deadlines.echoMiss = !w.inputEnd && o.timeout > 0 && o.echoWait >= o.timeout && len(s.rx) > 0
 	s.log.LogAttrs(ctx, slog.LevelInfo, "expect: no echo, matching without it",
 		slog.Duration("waited", ev.Duration.Round(time.Millisecond)), slog.Int("pending", len(s.rx)))
-	return nil
+	return deadlines, nil
 }
 
-// awaitEcho returns the number of bytes skipped before the echo.
-func (l *lease) awaitEcho(ctx context.Context, p Pattern, o matchOptions) (int, error) {
+// echoWaiter matches only the command echo, without response rules.
+func (l *lease) echoWaiter(p Pattern, o matchOptions) *waiter {
 	// The response search window can exclude the entire command when
 	// the peer returns the echo and response in a single read.
 	eo := matchOptions{timeout: o.timeout, idle: o.idle, pendingLimit: o.pendingLimit}
 	if o.echoWait > 0 {
-		eo.timeout, eo.idle = o.echoWait, 0
+		eo.timeout = o.echoWait
 		if o.timeout > 0 {
 			eo.timeout = min(o.echoWait, o.timeout)
 		}
 	}
 	m := newMember(l, []Case{{Name: "echo", Pattern: p}}, eo)
 	m.skipSessionRules = true
-	w := newWaiter(eo, l.wake, m)
-	_, r, err := w.run(ctx)
-	switch {
-	case err == nil:
-		return len(r.Before), nil
-	case o.echoWait > 0 && errors.Is(err, ErrTimeout):
-		return 0, errEchoMissed // the input stays for the cases
-	}
-	return 0, fmt.Errorf("%w: %w", ErrNoEcho, err)
+	return newWaiter(eo, l.wake, m)
 }
 
 // discard drops the input pending on a held lease and returns its size.

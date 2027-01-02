@@ -98,34 +98,32 @@ func runRoutes(ctx context.Context, routes []*relayRoute) error {
 	var wg sync.WaitGroup
 	for i, r := range routes {
 		wg.Go(func() {
+			// Cancel siblings before flushing, even on a handler's Goexit.
+			defer r.finishOutput(&errs[i])
 			defer cancel()
 			normal := false
-			defer func() {
-				if recover() != nil {
-					errs[i] = errors.Join(errs[i], &CallbackError{Kind: CallbackPanicked})
-				} else if !normal {
-					errs[i] = errors.Join(errs[i], &CallbackError{Kind: CallbackExited})
-				}
-			}()
+			defer catchRouteFailure(&errs[i], &normal)
 			err := r.run(run)
 			// Ignore only plain sibling cancellation. Wrapped errors may
 			// carry an admitted byte count or an independent close error.
 			if err != run.Err() { //nolint:errorlint // preserve wrapped cancellation and partial writes
 				errs[i] = err
 			}
-			// Stop siblings before writing the tail. Keep finalization
-			// inside this goroutine's panic and Goexit boundary.
-			cancel()
-			if r.out != nil {
-				if flushErr := r.finishOutput(); flushErr != nil && !errors.Is(errs[i], flushErr) {
-					errs[i] = errors.Join(errs[i], flushErr)
-				}
-			}
 			normal = true
 		})
 	}
 	wg.Wait()
 	return errors.Join(append(errs, ctx.Err())...)
+}
+
+// The handler and the final output write can each panic or call Goexit.
+// Keep both failures without exposing the panic values.
+func catchRouteFailure(err *error, normal *bool) {
+	if recover() != nil {
+		*err = errors.Join(*err, &CallbackError{Kind: CallbackPanicked})
+	} else if !*normal {
+		*err = errors.Join(*err, &CallbackError{Kind: CallbackExited})
+	}
 }
 
 // relayRoute is one route's state, owned by its goroutine.
@@ -258,8 +256,17 @@ func (r *relayRoute) forwardMatch(ctx context.Context, start, end int) error {
 	return r.out.write(r.filter.Skip(skipped))
 }
 
-func (r *relayRoute) finishOutput() error {
-	return r.out.write(r.filter.Finish(r.m.s.rx[r.routed:], cleanEOF(r.m.s.rxErr)))
+func (r *relayRoute) finishOutput(err *error) {
+	if r.out == nil {
+		return
+	}
+	normal := false
+	defer catchRouteFailure(err, &normal)
+	tail := r.filter.Finish(r.m.s.rx[r.routed:], cleanEOF(r.m.s.rxErr))
+	if flushErr := r.out.write(tail); flushErr != nil && !errors.Is(*err, flushErr) {
+		*err = errors.Join(*err, flushErr)
+	}
+	normal = true
 }
 
 func (r *relayRoute) forwardTo(ctx context.Context, end int) error {

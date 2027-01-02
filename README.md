@@ -56,6 +56,13 @@ discards pending input at write admission, including late replies that arrived
 while the command waited for another writer. `WithSearchWindow` limits response
 matching only. Never pass a password as a command to be echoed.
 
+The echo and response share the relative and idle timers. Choose a shorter
+`WithEchoWait` than `WithTimeout` to leave time for the response. If the echo
+wait consumes the entire relative timeout, the cases can still match a
+response already in the buffer. At clean EOF, an optional echo wait hands
+the remaining input to the response cases, including an explicit EOF case.
+An idle timeout or an abnormal read failure ends the exchange.
+
 If late input can invalidate a command, pass `expect.WithEmptyInput()`
 to `Exchange`. At write admission, queued input takes precedence over
 echo synchronization. The command stays unsent and the session keeps

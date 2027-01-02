@@ -142,7 +142,8 @@ func WithOutput() MatchOption {
 // echo synchronization and the response. Input after an accepted match in
 // the same read belongs to the next scan. If no match fits, ErrBufferLimit
 // leaves input pending without copying the oversized buffer into Before.
-// This does not bound transport read-ahead or cumulative output.
+// This does not bound transport read-ahead, cumulative output or bytes
+// already displayed to the operator by Interact.
 func WithPendingLimit(n int) MatchOption {
 	return func(o *matchOptions) error {
 		if n < 0 {

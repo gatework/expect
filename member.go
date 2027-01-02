@@ -19,7 +19,8 @@ type entry struct {
 	st         scan.State
 	hits       int
 	limit      int
-	previewEnd int // skip previews already observed by this case
+	previewEnd int // end of previously previewed text still intact
+	resume     int // usually previewEnd, earlier if an edit cut through a match
 }
 
 // member is one session taking part in a wait: a single Expect has one,
@@ -30,6 +31,7 @@ type member struct {
 	group            *Group // current membership bounds a group handler's context
 	forwarding       bool   // unmatched input is forwarded before trimming
 	skipSessionRules bool   // internal exchanges match only their own cases
+	eofHandled       bool   // the EOF handler continued during this wait
 	l                *lease
 	s                *Session
 	cases            []entry // foreground cases selecting this session
@@ -111,7 +113,7 @@ func (m *member) admitText(e *entry, mt scan.Match) error {
 	}
 	// A whole read may contain both the match and later input. Charge only
 	// the raw prefix including controls hidden by terminal filtering.
-	if m.l.pendingLimit > 0 && m.l.overLimit() && m.s.pending.SourceLen(mt.End, m.l.raw) > m.l.limit() {
+	if m.l.overPendingLimit() && m.s.pending.SourceLen(mt.End, m.l.raw) > m.l.limit() {
 		return ErrBufferLimit
 	}
 	return m.admit(e)
@@ -121,7 +123,7 @@ func (m *member) admitText(e *entry, mt scan.Match) error {
 func (m *member) fireText(ctx context.Context, e *entry, mt scan.Match) outcome {
 	if e.c.NoConsume {
 		r := m.result(e, m.s.rx[:mt.End], mt, "")
-		e.previewEnd = mt.End
+		e.previewEnd, e.resume = mt.End, mt.End
 		return m.handle(ctx, e, r, mt.End)
 	}
 	keep := mt.End
@@ -200,7 +202,8 @@ func (m *member) invoke(ctx context.Context, handler Handler, r Result) (Action,
 	if m.l.wrapHandler != nil {
 		handler = m.l.wrapHandler(handler)
 	}
-	return handler(ctx, m.s, r)
+	act, err := handler(ctx, m.s, r)
+	return act, m.s.closedErr(err)
 }
 
 // admit counts a match of e and enforces its limit before anything is
@@ -223,9 +226,13 @@ func (m *member) scanText(o matchOptions) (*entry, scan.Match, bool) {
 	// A handler may replace the rules while more of this batch is pending.
 	m.refreshRules()
 	if !m.l.raw && m.rewrites != m.s.rewrites {
-		// Terminal edits only change text offsets. Raw receivers own
-		// their lease throughout and reset on each explicit consume.
-		m.reset()
+		// A paused background wait can miss several rewrites. Only the
+		// most recent one describes which text survived.
+		if m.rewrites+1 == m.s.rewrites {
+			m.restart(0, m.s.unchanged)
+		} else {
+			m.reset()
+		}
 	}
 	lim := scan.Limits{Final: m.l.ended(), Window: o.window}
 	for _, g := range m.groups() {
@@ -236,16 +243,7 @@ func (m *member) scanText(o matchOptions) (*entry, scan.Match, bool) {
 			if !e.c.Pattern.isText() {
 				continue
 			}
-			el := lim
-			el.After = e.previewEnd
-			if e.c.Settle > 0 {
-				line := m.lastLineLen()
-				if line == 0 {
-					continue // a prompt is never an empty line
-				}
-				el.Window = min(line, cmp.Or(el.Window, line))
-			}
-			mt, ok := e.c.Pattern.m.Find(m.s.rx, &e.st, el)
+			mt, ok := m.findText(e, lim)
 			if !ok {
 				continue
 			}
@@ -261,6 +259,38 @@ func (m *member) scanText(o matchOptions) (*entry, scan.Match, bool) {
 		}
 	}
 	return nil, scan.Match{}, false
+}
+
+// findText restricts a settling prompt to the current, nonempty line.
+func (m *member) findText(e *entry, lim scan.Limits) (scan.Match, bool) {
+	if e.c.Settle == 0 {
+		return e.find(m.s.rx, lim)
+	}
+	line := m.lastLineLen()
+	if line == 0 {
+		return scan.Match{}, false
+	}
+	lim.Window = min(line, cmp.Or(lim.Window, line))
+	mt, ok := e.find(m.s.rx, lim)
+	// A regexp may have matched the end of the complete runes while
+	// more bytes follow. A raw literal can match those bytes too.
+	if ok && mt.End < len(m.s.rx) && !lim.Final && scan.PartialRune(m.s.rx) {
+		return scan.Match{}, false
+	}
+	return mt, ok
+}
+
+// After a redraw a match may straddle the edit. Skip only previews
+// wholly within the untouched prefix, without saving a hit history.
+func (e *entry) find(rx []byte, lim scan.Limits) (scan.Match, bool) {
+	for {
+		lim.After = e.resume
+		mt, ok := e.c.Pattern.m.Find(rx, &e.st, lim)
+		if !ok || mt.End > e.previewEnd || mt.End == mt.Start {
+			return mt, ok
+		}
+		e.resume = mt.End
+	}
 }
 
 // lastLineLen shares the search for the last LF across Settle cases.
@@ -318,7 +348,11 @@ func (m *member) inputEvent() *entry {
 
 // forwardStep admits a match before forwarding it and runs the handler
 // only after successful delivery. Interact has already shown the input.
-func (m *member) forwardStep(ctx context.Context, o matchOptions, forward func(context.Context, int, int) error) outcome {
+func (m *member) forwardStep(ctx context.Context, o matchOptions, offset *int, forward func(context.Context, int, int) error) outcome {
+	// Consumption precedes the handler. Even when it panics or exits,
+	// finalization needs the offset relative to the remaining suffix.
+	before := len(m.s.rx)
+	defer func() { *offset -= before - len(m.s.rx) }()
 	if e, mt, ok := m.scanText(o); ok {
 		if err := m.admitText(e, mt); err != nil {
 			return m.failure(err)
@@ -329,6 +363,9 @@ func (m *member) forwardStep(ctx context.Context, o matchOptions, forward func(c
 			}
 		}
 		return m.fireText(ctx, e, mt)
+	}
+	if m.l.overPendingLimit() {
+		return m.failure(ErrBufferLimit)
 	}
 	e := m.inputEvent()
 	if e == nil {
@@ -384,16 +421,16 @@ func (m *member) collectOutput(keep int) (string, error) {
 }
 
 // reset forgets search progress after the buffer was consumed.
-func (m *member) reset() { m.restart(0) }
+func (m *member) reset() { m.restart(0, 0) }
 
-// trim advances past forwarded input without revisiting a preview that
-// is still entirely inside the retained suffix.
+// trim hands a prefix to a stream without revisiting previews retained
+// in the suffix.
 func (m *member) trim(n int) {
 	m.l.consume(n)
-	m.restart(n)
+	m.restart(n, len(m.s.rx))
 }
 
-func (m *member) restart(trimmed int) {
+func (m *member) restart(trimmed, unchanged int) {
 	m.rewrites = m.s.rewrites
 	m.lineStart, m.lineScanned = 0, 0
 	m.settling = nil
@@ -402,10 +439,13 @@ func (m *member) restart(trimmed int) {
 		for i := range g {
 			e := &g[i]
 			e.st.Reset()
-			if trimmed > 0 {
-				e.previewEnd = max(0, e.previewEnd-trimmed)
-			} else {
-				e.previewEnd = 0
+			if e.previewEnd == 0 {
+				continue
+			}
+			e.previewEnd = min(unchanged, max(0, e.previewEnd-trimmed))
+			e.resume = max(0, e.resume-trimmed)
+			if e.resume > unchanged {
+				e.resume = 0
 			}
 		}
 	}

@@ -32,6 +32,134 @@ func (b *syncBuffer) String() string {
 	return b.b.String()
 }
 
+func TestReceivers_ContinueAtEOF(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		pattern expect.Pattern
+		action  expect.Action
+		limit   int
+	}{
+		{"Expect", expect.EOF(), expect.Continue, 0},
+		{"Poll", expect.Default(), expect.ContinueKeepTimer, expect.Unlimited},
+		{"Background", expect.EOF(), expect.ContinueKeepTimer, expect.Unlimited},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				p.say("tail")
+				synctest.Wait()
+				_ = p.conn.Close()
+				synctest.Wait()
+				var calls int
+				c := expect.Case{Pattern: tt.pattern, Limit: tt.limit}
+				c.Handler = func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+					calls++
+					if calls > 1 || r.Before != "tail" {
+						return expect.Return, errors.New("unexpected EOF dispatch")
+					}
+					return tt.action, nil
+				}
+				r, err := runReceiver(t, tt.name, s, c)
+				if !errors.Is(err, io.EOF) || calls != 1 || r.CaseIndex != -1 || r.Output != "tail" || r.Before != "" {
+					t.Fatalf("calls=%d, result=%+v, err=%v", calls, r, err)
+				}
+				r, err = s.Poll(t.Context(), []expect.Case{{Pattern: expect.EOF()}})
+				if err != nil || r.CaseIndex != 0 || r.Before != "" {
+					t.Fatalf("next wait: %+v, %v", r, err)
+				}
+			})
+		})
+	}
+}
+
+func TestReceivers_CloseDuringHandler(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"Expect", "Poll", "Background", "Stream"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t, expect.WithBufferLimit(1))
+				p.say("!")
+				synctest.Wait()
+				if name == "Poll" {
+					// The peer's EOF is already the first cause in Session.Err.
+					_ = p.conn.Close()
+					<-s.Done()
+				}
+				c := lit("stop", "!")
+				entered := make(chan struct{})
+				cause := errors.New("handler interrupted")
+				c.Handler = func(ctx context.Context, _ *expect.Session, _ expect.Result) (expect.Action, error) {
+					close(entered)
+					<-ctx.Done()
+					if name == "Stream" {
+						return expect.Return, errors.Join(ctx.Err(), cause)
+					}
+					return expect.Return, ctx.Err()
+				}
+				go func() {
+					<-entered
+					_ = s.Close()
+				}()
+				_, err := runReceiver(t, name, s, c)
+				if !errors.Is(err, expect.ErrClosed) || !errors.Is(err, context.Canceled) {
+					t.Fatalf("interrupted handler: %v", err)
+				}
+				if name == "Stream" && !errors.Is(err, cause) {
+					t.Fatalf("missing handler cause: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func runReceiver(t *testing.T, name string, s *expect.Session, c expect.Case) (expect.Result, error) {
+	t.Helper()
+	cases := []expect.Case{c}
+	switch name {
+	case "Poll":
+		return s.Poll(t.Context(), cases, expect.WithOutput())
+	case "Stream":
+		return s.Expect(t.Context(), nil, expect.WithStreamingFallback(c.Handler))
+	case "Background":
+		b, err := s.StartBackground(t.Context(), cases, expect.WithOutput())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := b.Wait(t.Context())
+		if stopErr := b.Stop(t.Context()); !errors.Is(stopErr, err) {
+			t.Errorf("Stop=%v, Wait=%v", stopErr, err)
+		}
+		return r, err
+	default:
+		return s.Expect(t.Context(), cases, expect.WithOutput())
+	}
+}
+
+func TestReceivers_FailedReplyAfterEOF(t *testing.T) {
+	t.Parallel()
+	conn := &chunkWriter{chunkConn: newChunkConn([]byte("!")), failAt: 1}
+	conn.eof = true
+	s, err := expect.NewSession(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	<-s.Done()
+	c := lit("reply", "!")
+	c.Handler = expect.ReplyThenContinue("ok")
+	_, err = s.Poll(t.Context(), []expect.Case{c})
+	write, ok := errors.AsType[*expect.WriteError](err)
+	if !ok || write.Written != 2 || !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, expect.ErrClosed) {
+		t.Fatalf("failed reply: %v", err)
+	}
+	if !errors.Is(s.Err(), io.EOF) || len(conn.writes) != 1 {
+		t.Fatalf("session error=%v, writes=%d", s.Err(), len(conn.writes))
+	}
+}
+
 func TestReceivers_CloseDuringAdmission(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"group", "relay"} {

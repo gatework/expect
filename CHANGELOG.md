@@ -4,6 +4,18 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.12.3] - 2027-01-01
+
+- Let optional echo matching hand the last response to the caller's cases at clean EOF. Preserve terminal read failures, including unexpected EOF and wrapped timeouts.
+- Preserve previews of retained matches when streaming unmatched input or editing a terminal suffix. Erasing and redrawing a match makes it eligible again.
+- Deliver a clean EOF only once per member in a wait. Continuing after EOF lets a Group wait for its remaining members. A fully exhausted wait returns EOF.
+- Preserve ErrClosed alongside handler errors when closing a session interrupts a callback. A failed reply keeps its own write error.
+- Flush the redacted Relay tail when a handler panics or calls Goexit. Keep both callback and output errors without retrying writes.
+- Share the relative and idle deadlines across command echo and response matching in Exchange. An optional echo wait now respects idle timeouts.
+- Defer prompt confirmation when the trailing UTF-8 character is incomplete.
+- Enforce WithPendingLimit before Relay and Interact handle input events or discard unmatched bytes. An accepted prefix can still leave later input pending.
+- Reuse the filtered text buffer when a color sequence arrives after a large plain response.
+
 ## [0.12.2] - 2027-01-01
 
 - Honor the last echo option in Exchange. A required echo after an optional one now fails with ErrNoEcho when the device only returns a prompt.
