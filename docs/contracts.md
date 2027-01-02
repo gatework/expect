@@ -28,14 +28,14 @@
 - 处理器返回错误时，`CaseIndex` 和 `RuleIndex` 均为 -1，`Before` 保留待处理输入，`Output` 保留已收集的内容。预览不消费输入，流式回退已经交出的分块不再返回（`TestSession_HandlerFailure`）。
 - 超时保留待处理输入，下一次等待可见（`TestSession_TimeoutKeepsInput`）；`Timeout` 用例获得新预算并可继续（`TestSession_TimeoutCase`）。
 - `Poll` 在扫描开始时取一次已排队的输入，后续到达的字节留给下一次接收。超时最多分派一次，`Timeout` 或 `Default` 处理器可以更新规则并继续扫描同一份输入，仍无匹配时返回 `ErrTimeout`。取消后停止继续匹配，尚未消费的输入仍保留（`TestSession_PollUsesQueuedInputAtEntry`、`TestSession_PollContinuesAfterTimeout`、`TestSession_PollStopsAfterCancellation`）。
-- 空闲超时包含处理器执行时间。连续匹配或重复的超时处理器不会推迟空闲检查，已排队的新输入优先。已经处理过的 EOF 不会重置计时。超时后仍可接收未消费的尾部（`TestSession_IdleTimeout`、`TestReceivers_IdleTimeoutBetweenHandlers`、`TestForwardingReceivers_InputDuringHandler`）。
+- 空闲超时包含处理器执行时间。两个计时器同时到期且没有新输入时，空闲超时优先于超时用例和可选回显回退（`TestReceivers_SimultaneousDeadlines`）。连续匹配或重复的超时处理器不会推迟空闲检查，已排队的新输入优先。已经处理过的 EOF 不会重置计时。超时后仍可接收未消费的尾部（`TestSession_IdleTimeout`、`TestReceivers_IdleTimeoutBetweenHandlers`、`TestForwardingReceivers_InputDuringHandler`）。
 - 搜索窗口按字节计数，包含尚未收齐的 UTF-8 字符。`Line` 只接受真实行首，模式末尾的空格、制表符和 NUL 必须原样出现。滑动窗口会重新判断开头断言，Relay 会保留相关上下文（`TestLine_RequiredPadding`、`TestRelay_SlidingWindowAssertion`、`TestMatcher_WindowWithPartialRune`、`TestLine_SearchWindow`、`TestFind_SlidingWindow`）。
 - EOF：无用例返回 `io.EOF` 并保留尾部；`EOF` 用例消费尾部（`TestSession_EOF`）。由 EOF 与其他错误合并的错误不是干净 EOF。
 - 一次等待中，每个成员只分派一次正常 EOF。由 EOF 触发的 `EOF` 或 `Default` 处理器选择继续后，Group 仍等待其他成员，已结束成员保留租约直到移除或等待结束。全部耗尽时返回 `io.EOF`。下一次等待仍可接收 EOF（`TestReceivers_ContinueAtEOF`、`TestGroup_ContinueAtEOF`）。
 - 缓冲上限：`ErrBufferLimit` 不丢数据；`FullBuffer` 显式消费（`TestSession_BufferLimit`）；流式回退分块交出且总和完整（`TestWithStreamingFallback`）。
 - 流式回退交出前缀时，仍在保留区内的 `NoConsume` 匹配只预览一次，后续等待仍可消费尾部。同一次连续等待中，终端改写匹配之后的字节不重复预览。匹配内容被部分或全部擦除并重写后可再次预览（`TestStreamingFallback_RetainedPreview`、`TestStreamingFallback_PreviewAfterTerminalEdit`）。
 - 次数上限在消费前检查（`TestSession_CaseLimit`）；`NoConsume` 继续时按顺序预览不重叠的匹配，同一批输入中的每个匹配只观察一次，其他用例仍可消费全部输入（`TestRelay_PreviewsInOneRead`、`TestMatcher_PreviewAssertions`、`TestSession_NoConsume`、`TestSession_NoConsumeAcrossChunks`）。
-- `Settle` 提示符只在最后一行匹配，静默满时长才触发，输入结束立即确认，Poll 不等待，Group 共用计时。若候选提示符之后还有未收齐的 UTF-8 字符，继续等待读入。原始字节匹配已覆盖最后一个字节时仍可确认（`TestSettle_SplitRuneAfterPrompt`、`TestSettle_RawLiteral`）。消费或终端改写后重新确定最后一行（`TestSettle_PromptInOutput`、`TestSettle_EndOfInputConfirms`、`TestSettle_Group`、`TestMember_SettleLastLine`）。
+- `Settle` 提示符只在最后一行匹配。单独的 CR 和 LF 都能划分新行，回车刷新后旧提示符失效（`TestSettle_CarriageReturn`）。静默满时长才触发，输入结束立即确认，Poll 不等待，Group 共用计时。若候选提示符之后还有未收齐的 UTF-8 字符，继续等待读入。原始字节匹配已覆盖最后一个字节时仍可确认（`TestSettle_SplitRuneAfterPrompt`、`TestSettle_RawLiteral`）。消费或终端改写后重新确定最后一行（`TestSettle_PromptInOutput`、`TestSettle_EndOfInputConfirms`、`TestSettle_Group`、`TestMember_SettleLastLine`）。
 - `Drain` 返回规则匹配结果，`WithOutput` 按顺序收集规则消费的内容和静默或输入结束时清空的尾部。尾部超过剩余额度时仍会清空，返回 `ErrOutputLimit` 和限额内的输出，并保留同时发生的读取错误。未处理的缓冲溢出仍保留输入（`TestDrain_Output`、`TestDrain_OverflowAtEOF`）。
 - `WithOutput` 按序收集继续与返回的全部消费字节，`Omit` 排除匹配文本。`WithOutputLimit(n)` 最多保留 n 字节。越界时消费该匹配并跳过处理器，之后的输入仍可接收（`TestWithOutput`、`TestCase_Omit`、`TestWithOutputLimit`、`TestWithOutputLimit_EOF`）。
 - `WithTerminalFilter` 剥离控制序列，退格与光标左移擦除未消费字符。任意分块结果一致，`Tap` 保留脱敏后的控制序列（`FuzzFilterChunks`（internal/vt）、`TestTerminalFilter_HuaweiPager`）。
@@ -46,7 +46,7 @@
 - 解码最多保留 32 KiB 未决输入，单次转换最多输出 256 KiB。稀疏输出释放过大的底层数组（`TestStreamDecoder_Limits`、`TestStreamDecoder_CompactSparseOutput`）。
 - 解码失败时保留有效前缀，错误文本隐藏输入，调用方仍可检查底层原因。首个字符放不下时扩容重试（`TestWithCharset_DecodeFailure`、`TestSession_DecodePartialFailure`、`TestStreamDecoder_GrowBeforeFirstRune`）。
 - `SetRules` 同时替换 Before 和 After 规则，在下一次扫描生效。处理器可更新规则后继续扫描同一批输入。重新安装相同规则也会重置命中次数（`TestSession_SetRules`、`TestSession_SetRulesResetsLimit`、`TestSession_ConcurrentRules`、`TestForwardingReceivers_SetRulesBetweenMatches`）。
-- 任意分块与一次性到达结果一致（`FuzzSessionChunks`、`FuzzFindChunks`）。
+- 任意分块与一次性到达结果一致（`FuzzSessionChunks`、`FuzzFindChunks`）。增量计算的行起点和一次扫描的行起点都应与标准库查找最后一个 CR 或 LF 的结果一致（`TestLastLineStart`、`FuzzLastLineStart`）。
 
 ## 写入
 
@@ -90,7 +90,7 @@
 - 主动关闭会话打断处理器时，错误链同时保留 `ErrClosed` 和处理器错误。单独调用 `Background.Stop` 仍可正常停止。应答写入失败导致的会话退役保留原始写入错误（`TestReceivers_CloseDuringHandler`、`TestReceivers_FailedReplyAfterEOF`）。
 - 处理器报错后仍刷新已接收的脱敏输出，保留刷新与处理器错误，失败写入不重试。Relay 的最后一次输出也捕获 panic（`TestForwardingReceivers_FlushOnFailure`、`TestRelay_FinalOutputPanic`）。
 - `Background.Wait` 多次调用返回独立捕获组。处理器 panic 或 Goexit 时返回失败索引、待处理尾部以及已收集的输出（`TestBackground_Panic`、`TestBackground_WaitDetachedCaptures`）。
-- Background 暂停交还输入、恢复重新获取、暂停中可停止、回调 panic 报告为 `CallbackError`（`TestBackground_*`）。
+- Background 暂停时交还输入，恢复时重新获取，暂停中可停止，回调 panic 报告为 `CallbackError`（`TestBackground_*`）。暂停期间冻结相对超时、空闲超时和 `Settle` 静默计时。恢复时若收到新输入，提示符须重新等待完整的静默时长（`TestBackground_PauseSettle`）。
 - Group 支持成员绑定和运行中增删成员。成员关闭后，下一轮匹配在消费其他成员的输入前返回 `ErrClosed`（`TestGroup_Expect`、`TestGroup_AddRemove`、`TestGroup_ClosedMemberStopsMatching`、`TestGroup_ClosedMemberSkipsTimeoutHandler`）。
 - Group 和 Relay 等待初始成员的保活结束时，关闭已取得租约的任一成员会打断等待并释放其他租约（`TestReceivers_CloseDuringAdmission`）。
 - 连续匹配期间，Background 在处理器之间响应暂停。Group 等待保活租约期间，取消成员变更会立即结束等待（`TestBackground_PauseBetweenContinuingMatches`、`TestGroup_CancelMembershipChangeDuringAdmission`）。
@@ -98,7 +98,9 @@
 - Interact 输出脱敏、输入宏、退出键关闭输入（`TestSession_Interact`、`TestSession_InteractOutputCase`）。
 - Interact 的本地回显在提前返回时使用缓冲中的后续字节做脱敏判断。行尾仍未知时，保守遮蔽可能被捕获的部分（`TestInteract_EchoLineRulePastReturn`）。
 - Unix 上，`WithInteractCookedCallbacks` 在处理器执行期间暂停终端预读，恢复借入终端原有的模式与文件标志。回调返回后可继续接收按键。回调中关闭借入终端会报告恢复失败。子进程不会继承终端副本（`TestInteractTerminal_CookedInput`、`TestInteractTerminal_CloseDuringCallback`、`TestDuplicate_CloseOnExec`）。
+- Interact 处理最后一批按键后仍会报告同次读取的非正常错误。输入宏返回、退出键和处理器错误都不会掩盖该错误（`TestInteract_FinalInput`）。输入关闭时的 panic 或 Goexit 通过 `CallbackError` 返回，原有错误仍可追溯，会话可继续接收（`TestInteract_AbnormalInputClose`）。
 - Interact 保留输入关闭失败和原有错误，隐藏输入端的错误详情。Unix 终端恢复失败可追溯，无法恢复普通模式时跳过要求该模式的回调（`TestInteract_InputCloseError`、`TestInteractTerminal_Restore`、`TestRestoringFile_RestoreFailureSkipsHandler`、`TestRestoringFile_ClosePreservesBothFailures`）。
+- Interact 和 Relay 传给输出端的切片容量等于本次写入长度。Relay 隐藏的匹配和未转发的后续输入不会通过扩展切片暴露（`TestForwardingReceivers_OutputBoundary`）。
 - Interact 和 Relay 不保留累计匹配输出，仍按 `WithOutputLimit` 限制远端匹配消费的字节。预览不计数，`Omit` 只计前文，越界时消费匹配并跳过处理器（`TestStreamMember_NoRetainedOutput`、`TestForwardingReceivers_OutputLimit`）。
 - 组合匹配 `All` 使用滑动窗口时，Relay 保留可能因窗口移动而匹配的更早字节（`TestMatcher_HoldAllSlidingWindow`、`TestRelay_SlidingWindowAssertion`）。
 - Relay 扣留可能匹配的字节（含会话规则）、EOF/Return 结束、源不可重复（`TestRelay*`、`TestRelay_HoldsSessionRulePrefix`）。
@@ -115,6 +117,6 @@
 
 ## 交互预算与诊断
 
-- `WithPendingLimit(n)` 取正数时，与会话上限取较小值，零保留会话策略。回显与响应按解码后、终端过滤前的输入分别计算。一次读取中，匹配结束后的字节留给下一次扫描。超限且没有可接收的匹配时，先于 `FullBuffer`、EOF 和流式回退返回 `ErrBufferLimit`，保留输入并省略超限的 `Before`。`Relay` 与 `Interact` 也遵循此限制（`TestForwardingReceivers_PendingLimit`）。该选项不限制读泵预取或 `Interact` 已经展示的输出。累计输出仍受 `WithOutputLimit` 控制。
+- `WithPendingLimit(n)` 取正数时，与会话上限取较小值，零保留会话策略。回显与响应按解码后、终端过滤前的输入分别计算。一次读取中，匹配结束后的字节留给下一次扫描。重复 `NoConsume` 预览共享的前文快照不超过有效上限，后续追加和终端改写不改变已交付的前文（`TestMember_BoundedPreview`、`TestPendingLimitPreviewSnapshots`）。超限且没有可接收的匹配时，先于 `FullBuffer`、EOF 和流式回退返回 `ErrBufferLimit`，保留输入并省略超限的 `Before`。`Relay` 与 `Interact` 也遵循此限制（`TestForwardingReceivers_PendingLimit`）。该选项不限制读泵预取或 `Interact` 已经展示的输出。累计输出仍受 `WithOutputLimit` 控制。
 - `Poll` 扫描完毕没有匹配时保留 `ErrTimeout` 返回值。事件为 `PollMiss=true`、`Err=ClassNone`，计入 `Stats.Waits` 和 `PollMisses`。处理器返回的 `ErrTimeout` 计入失败和超时。接收租约冲突在等待开始前计入 `Busy`，输入、输出和命中次数越界计入 `Limits`。请求方取消计入 `Cancellations`，截止时间与空闲、相对超时计入 `Timeouts`。
 - `Result.Before/Match/Output/Captures`、`Capture.Text`、带原因的错误的 `Cause` 默认不参加 JSON 和 YAML 编码。日志使用 `slog.LogValuer` 摘要，应用仍须为会话和规则选用公开标签。原始字段和 `errors.Is/As` 对进程内调用方保持可用。

@@ -57,6 +57,7 @@ func WithTimeout(d time.Duration) MatchOption {
 // WithIdleTimeout fails the wait with ErrIdleTimeout when no input arrives
 // for d. Handler time counts. Continue resets only the relative timer.
 // Input already queued when the idle timer fires takes priority.
+// Otherwise an expired idle timer takes precedence over WithTimeout.
 // Zero disables the idle timer.
 func WithIdleTimeout(d time.Duration) MatchOption {
 	return func(o *matchOptions) error {

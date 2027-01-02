@@ -54,9 +54,9 @@ func (s *Session) StartBackground(ctx context.Context, cases []Case, opts ...Mat
 	return b, nil
 }
 
-// Pause waits for the running handler to return, freezes the relative
-// timers and releases the input. The parent context keeps running.
-// A completed wait returns ErrClosed.
+// Pause waits for the running handler to return, freezes the relative,
+// idle and Settle timers and releases the input. The parent context
+// keeps running. A completed wait returns ErrClosed.
 func (b *Background) Pause(ctx context.Context) error {
 	if err := b.pmu.Acquire(ctx, 1); err != nil {
 		return err
@@ -69,9 +69,16 @@ func (b *Background) Pause(ctx context.Context) error {
 	pause := func(waitCtx context.Context, w *waiter) {
 		w.timer.pause()
 		w.idle.pause()
-		w.members[0].l.release()
+		w.stopSettle()
+		m := w.members[0]
+		paused := time.Now()
+		m.l.release()
 		close(ack)
 		b.waitResume(waitCtx, w)
+		// The next scan restarts the full period if the input changed.
+		if m.settling != nil {
+			m.settleDue = m.settleDue.Add(time.Since(paused))
+		}
 	}
 	select {
 	case b.ctl <- pause:

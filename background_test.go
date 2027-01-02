@@ -53,6 +53,48 @@ func TestBackground_PauseBetweenContinuingMatches(t *testing.T) {
 	})
 }
 
+func TestBackground_PauseSettle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, during string
+		remaining    time.Duration
+	}{
+		{"unchanged", "", 750 * time.Millisecond},
+		{"redrawn", "\rr2#", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t)
+				c := expect.Case{Pattern: expect.MustCompile(`r[12]#`), Settle: time.Second}
+				b, err := s.StartBackground(t.Context(), []expect.Case{c}, expect.WithTimeout(2*time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.say("r1#")
+				synctest.Wait()
+				time.Sleep(250 * time.Millisecond)
+				if err := b.Pause(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if tc.during != "" {
+					p.say(tc.during)
+					synctest.Wait()
+				}
+				time.Sleep(3 * time.Second)
+				start := time.Now()
+				if err := b.Resume(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				r, err := b.Wait(t.Context())
+				if elapsed := time.Since(start); err != nil || elapsed != tc.remaining || r.Before+r.Match != "r1#"+tc.during {
+					t.Fatalf("after resume: %v, %v, elapsed %v", r, err, elapsed)
+				}
+			})
+		})
+	}
+}
+
 func TestBackground_PauseResume(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

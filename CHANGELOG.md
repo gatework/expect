@@ -4,6 +4,14 @@ All notable changes are recorded here, following Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.12.4] - 2027-01-02
+
+- Treat both CR and LF as line boundaries for Settle prompts. A background pause freezes the remaining quiet period. New input restarts it on resume.
+- Give an expired idle timer priority when both wait timers are due. An optional echo wait can no longer accept a buffered response after an idle timeout.
+- Extend the NoConsume snapshot across reads without recopying earlier input. WithPendingLimit bounds the snapshot even when the same read includes a much larger response.
+- Limit each Interact and Relay output slice to the bytes being written. A writer cannot reslice it into withheld matches or pending input.
+- Preserve operator read failures delivered with the final macro or escape. Interact reports input close panics and Goexit as CallbackError while preserving earlier errors.
+
 ## [0.12.3] - 2027-01-01
 
 - Let optional echo matching hand the last response to the caller's cases at clean EOF. Preserve terminal read failures, including unexpected EOF and wrapped timeouts.

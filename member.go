@@ -1,7 +1,6 @@
 package expect
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"slices"
@@ -49,7 +48,7 @@ type member struct {
 	settleDue time.Time
 	remaining int             // bytes left under WithOutputLimit, negative if unbounded
 	out       strings.Builder // bytes consumed by matches, in order
-	preview   string          // immutable prefix shared across repeated NoConsume results
+	preview   strings.Builder // immutable prefix shared across repeated NoConsume results
 }
 
 // A group can bind most cases to other sessions. Allocate one contiguous
@@ -293,12 +292,12 @@ func (e *entry) find(rx []byte, lim scan.Limits) (scan.Match, bool) {
 	}
 }
 
-// lastLineLen shares the search for the last LF across Settle cases.
-// Between restarts the input only grows, even on a long line without LF.
+// lastLineLen shares the last CR or LF across Settle cases. A peer can
+// redraw a progress line with a bare CR. Only scan the appended bytes.
 func (m *member) lastLineLen() int {
 	rx := m.s.rx
-	if i := bytes.LastIndexByte(rx[m.lineScanned:], '\n'); i >= 0 {
-		m.lineStart = m.lineScanned + i + 1
+	if start := scan.LastLineStart(rx[m.lineScanned:]); start > 0 {
+		m.lineStart = m.lineScanned + start
 	}
 	m.lineScanned = len(rx)
 	return len(rx) - m.lineStart
@@ -402,24 +401,6 @@ func (m *member) refreshRules() {
 	m.rules = rs
 }
 
-// collectOutput charges a match against the output budget and returns
-// just the newly collected text. Callers consume the match even on error.
-func (m *member) collectOutput(keep int) (string, error) {
-	var err error
-	if m.remaining >= 0 {
-		if keep > m.remaining {
-			keep, err = m.remaining, ErrOutputLimit
-		}
-		m.remaining -= keep
-	}
-	if !m.collect || keep == 0 {
-		return "", err
-	}
-	start := m.out.Len()
-	m.out.Write(m.s.rx[:keep])
-	return m.out.String()[start:], err
-}
-
 // reset forgets search progress after the buffer was consumed.
 func (m *member) reset() { m.restart(0, 0) }
 
@@ -434,7 +415,7 @@ func (m *member) restart(trimmed, unchanged int) {
 	m.rewrites = m.s.rewrites
 	m.lineStart, m.lineScanned = 0, 0
 	m.settling = nil
-	m.preview = ""
+	m.preview.Reset()
 	for _, g := range m.groups() {
 		for i := range g {
 			e := &g[i]
@@ -449,71 +430,6 @@ func (m *member) restart(trimmed, unchanged int) {
 			}
 		}
 	}
-}
-
-// finish completes the Output of a result this member returns.
-func (m *member) finish(r Result) Result {
-	r.Output = m.out.String()
-	return r
-}
-
-func (m *member) failure(err error) outcome {
-	return outcome{m: m, r: m.pending(), err: err}
-}
-
-func (m *member) pending() Result {
-	if !m.l.held || m.l.draining {
-		return failed(m.s.id, nil)
-	}
-	return m.l.failed()
-}
-
-// result shares collected text with the returning result. Give handlers
-// independent strings so they cannot inadvertently retain earlier output.
-func (m *member) result(e *entry, buf []byte, mt scan.Match, text string) Result {
-	r := Result{Session: m.s.id, Name: e.c.Name, Scope: e.scope, Start: mt.Start, End: mt.End}
-	r.CaseIndex, r.RuleIndex = e.indices()
-	p := e.c.Pattern
-	switch {
-	case e.previewEnd > 0:
-		// Recopying the whole prefix for every preview is quadratic.
-		// Appends preserve it until restart invalidates the snapshot.
-		if len(m.preview) < mt.Start {
-			m.preview = string(m.s.rx)
-		}
-		r.Before = m.preview[:mt.Start]
-	case text != "" && e.c.Handler == nil:
-		r.Before, r.Match = text[:mt.Start], text[mt.Start:]
-	default:
-		r.Before = string(buf[:mt.Start])
-	}
-	if r.Match == "" {
-		// An exact literal already owns an immutable copy of the match.
-		// A folded match must retain the peer's spelling.
-		if p.kind == patternLiteral && !p.fold {
-			r.Match = p.text
-		} else {
-			r.Match = string(buf[mt.Start:])
-		}
-	}
-	if len(mt.Groups) <= 2 {
-		return r
-	}
-	names := p.m.Names()
-	r.Captures = make([]Capture, len(mt.Groups)/2-1)
-	for i := range r.Captures {
-		g := i + 1
-		a, b := mt.Groups[2*g], mt.Groups[2*g+1]
-		c := Capture{Start: a, End: b, Matched: a >= 0}
-		if g < len(names) {
-			c.Name = names[g]
-		}
-		if c.Matched {
-			c.Text = r.Match[a-mt.Start : b-mt.Start]
-		}
-		r.Captures[i] = c
-	}
-	return r
 }
 
 func (e *entry) indices() (caseIndex, ruleIndex int) {

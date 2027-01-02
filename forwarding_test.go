@@ -12,6 +12,50 @@ import (
 	"github.com/gatework/expect"
 )
 
+type boundedOutput struct{ strings.Builder }
+
+func (w *boundedOutput) Write(p []byte) (int, error) {
+	if cap(p) != len(p) {
+		return 0, errors.New("output contains spare capacity")
+	}
+	return w.Builder.Write(p)
+}
+
+func TestForwardingReceivers_OutputBoundary(t *testing.T) {
+	t.Parallel()
+	const body = "public|pending"
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"Interact", body},
+		{"Relay", "public"},
+		{"RelayForwardMatches", "public|"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, peer := pipe(t)
+				peer.say(body)
+				synctest.Wait()
+				var out boundedOutput
+				cases := []expect.Case{lit("delimiter", "|")}
+				var err error
+				if tc.name == "Relay" {
+					err = expect.Relay(t.Context(), []expect.Route{{Source: s, Output: &out, Cases: cases}})
+				} else {
+					err = forwardPending(t.Context(), s, &out, cases, tc.name == "RelayForwardMatches")
+				}
+				if err != nil || out.String() != tc.want {
+					t.Fatalf("forwarded %d bytes, err %v", out.Len(), err)
+				}
+				if r, err := s.Poll(t.Context(), []expect.Case{lit("tail", "pending")}); err != nil || r.Before != "" {
+					t.Fatalf("remaining input = %q, %v", r.Before, err)
+				}
+			})
+		})
+	}
+}
+
 func TestForwardingReceivers_OutputLimit(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"Relay", "Interact"} {

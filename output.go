@@ -3,6 +3,7 @@ package expect
 import (
 	"bytes"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/gatework/expect/internal/redact"
@@ -81,7 +82,8 @@ func (w *outputWriter) write(p []byte) error {
 	if w.err == nil {
 		// A panic or Goexit must also stop sibling routes using this writer.
 		w.err = io.ErrClosedPipe
-		n, err := w.dst.Write(p)
+		// The backing array can contain withheld matches or later input.
+		n, err := w.dst.Write(slices.Clip(p))
 		switch {
 		case err != nil:
 			w.err = &streamError{op: "write output", cause: err}

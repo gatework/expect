@@ -2,6 +2,7 @@ package expect
 
 import (
 	"bytes"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -62,6 +63,31 @@ func TestMember_SettleLastLine(t *testing.T) {
 	m.l.consume(len(s.rx))
 	m.reset()
 	check("r2#", 1)
+	check("\r", -1)
+	check("r1#", 0)
+	check("\r\nr2#", 1)
+}
+
+func TestMember_BoundedPreview(t *testing.T) {
+	t.Parallel()
+	s := &Session{log: slog.New(slog.DiscardHandler)}
+	s.o.bufferLimit = 1 << 20
+	s.rules.Store(&ruleSet{})
+	s.pending.Append(append([]byte("a!b!"), make([]byte, 128<<10)...))
+	s.rx = s.pending.Bytes(false)
+	c := Case{Pattern: Literal("!"), NoConsume: true}
+	o := matchOptions{pendingLimit: 4}
+	m := newMember(&lease{s: s, held: true}, []Case{c}, o)
+	for _, want := range []string{"a", "a!b"} {
+		e, mt, ok := m.scanText(o)
+		if !ok {
+			t.Fatal("missing preview")
+		}
+		out := m.fire(t.Context(), e, mt)
+		if out.err != nil || out.r.Before != want || m.preview.Len() > o.pendingLimit {
+			t.Fatalf("preview retained %d bytes for a %d-byte limit, err %v", m.preview.Len(), o.pendingLimit, out.err)
+		}
+	}
 }
 
 // BenchmarkMember_SettleUnterminatedLine scans a long line in small
@@ -80,6 +106,32 @@ func BenchmarkMember_SettleUnterminatedLine(b *testing.B) {
 			s.rx = data[:n]
 			if _, _, ok := m.scanText(matchOptions{}); ok {
 				b.Fatal("unexpected prompt")
+			}
+		}
+	}
+}
+
+// BenchmarkMember_PreviewGrowth observes one more match per input chunk.
+// A continued preview still needs the full preceding text.
+func BenchmarkMember_PreviewGrowth(b *testing.B) {
+	data := bytes.Repeat([]byte("x!"), 2048)
+	s := &Session{log: slog.New(slog.DiscardHandler)}
+	s.rules.Store(&ruleSet{})
+	s.o.bufferLimit = 1 << 20
+	c := Case{Pattern: Literal("!"), NoConsume: true}
+	m := newMember(&lease{s: s, held: true}, []Case{c}, matchOptions{})
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		m.reset()
+		for n := 2; n <= len(data); n += 2 {
+			s.rx = data[:n]
+			e, mt, ok := m.scanText(matchOptions{})
+			if !ok {
+				b.Fatal("missing preview")
+			}
+			if out := m.fire(b.Context(), e, mt); out.err != nil || len(out.r.Before) != n-1 {
+				b.Fatal("unexpected preview")
 			}
 		}
 	}
