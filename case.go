@@ -48,11 +48,11 @@ type Case struct {
 	// are already buffered. Other cases still see the full input.
 	// Consuming input resets the preview position.
 	NoConsume bool
-	// Settle makes the case a prompt: it matches only text on the final
-	// line of pending input, and fires only once no input has arrived for
-	// Settle, so a prompt-like string ("router#", "<HUAWEI>") in output cut
-	// at a chunk boundary does not end the wait early. New input restarts
-	// the quiet period; the end of input confirms at once. Poll, Interact
+	// Settle restricts a prompt to the final line of pending input.
+	// Both CR and LF start a new line. The case waits for a quiet period
+	// of this duration so a prompt-like string ("router#", "<HUAWEI>") at
+	// a chunk boundary does not end the wait early. New input restarts the
+	// quiet period. The end of input confirms at once. Poll, Interact
 	// and Relay do not wait for it. Typical values are 50 to 200 ms.
 	Settle time.Duration
 	// Omit keeps the matched text out of Result.Output (WithOutput); the

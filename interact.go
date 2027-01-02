@@ -14,9 +14,12 @@ const outputWindow = 64 << 10
 // output (redacted) and operator input is sent to the peer, until the
 // escape byte, an input or output case that returns, the end of either
 // stream, or ctx ends. It is the receiver for its duration. Interact owns
-// input once admitted and closes it on return; input.Close must interrupt
+// input once admitted and closes it on return. input.Close must interrupt
 // a blocked Read. output is borrowed. A clean end of either stream returns
-// nil if input closes successfully. Close failures preserve any prior error.
+// nil if input closes successfully. Input errors are reported even when
+// the same Read delivers a returning macro or escape. Close failures
+// preserve prior errors. A panic or Goexit in input.Read or input.Close
+// is reported as a *CallbackError.
 func (s *Session) Interact(ctx context.Context, input io.ReadCloser, output io.Writer, opts ...InteractOption) error {
 	o, err := applyInteractOptions(opts)
 	if err != nil {

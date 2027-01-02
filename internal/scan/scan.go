@@ -194,7 +194,7 @@ func (m *Matcher) Hold(buf []byte, window int) int {
 		}
 		return len(buf) - prefixSuffix(buf, m.lit, m.fold)
 	case kindLine:
-		return bytes.LastIndexAny(buf, "\r\n") + 1
+		return LastLineStart(buf)
 	case kindRegexp:
 		if !m.lineLocal {
 			return 0
@@ -269,6 +269,27 @@ func (m *Matcher) findLiteral(buf []byte, st *State, lim Limits) (Match, bool) {
 	return Match{}, false
 }
 
+// LastLineStart returns the byte offset immediately after the last CR or
+// LF, or zero if the input has no line break.
+func LastLineStart(buf []byte) int {
+	// IndexByte can skip long runs of ordinary text in bulk. Work back
+	// from the tail so a short final line never requires a full scan.
+	const block = 256
+	for len(buf) >= block {
+		tail := buf[len(buf)-block:]
+		if bytes.IndexByte(tail, '\n') >= 0 || bytes.IndexByte(tail, '\r') >= 0 {
+			break
+		}
+		buf = buf[:len(buf)-block]
+	}
+	for i, b := range slices.Backward(buf) {
+		if b == '\r' || b == '\n' {
+			return i + 1
+		}
+	}
+	return 0
+}
+
 func (m *Matcher) findLine(buf []byte, window int) (Match, bool) {
 	base := windowStart(0, len(buf), window)
 	end := base + len(bytes.TrimRight(buf[base:], linePadding)) + m.padding
@@ -277,7 +298,7 @@ func (m *Matcher) findLine(buf []byte, window int) (Match, bool) {
 	}
 	s := end - len(m.lit)
 	if m.fold {
-		s = base + bytes.LastIndexAny(buf[base:end], "\r\n") + 1
+		s = base + LastLineStart(buf[base:end])
 		if !bytes.EqualFold(buf[s:end], m.lit) {
 			return Match{}, false
 		}

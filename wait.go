@@ -361,7 +361,14 @@ func (w *waiter) stopSettle() {
 
 // timeout handles expiry of the relative timer.
 func (w *waiter) timeout(ctx context.Context) outcome {
-	if out := w.interrupted(ctx); out.m != nil {
+	// A blocking select can pick the relative timer when both are due.
+	// Apply the same idle priority as readyTimeout before dispatching a
+	// timeout case or allowing optional echo fallback.
+	if w.idle.c() != nil && !time.Now().Before(w.idle.deadline) {
+		if out := w.idleTimeout(ctx); out.m != nil {
+			return out
+		}
+	} else if out := w.interrupted(ctx); out.m != nil {
 		return out
 	}
 	for _, m := range w.members {

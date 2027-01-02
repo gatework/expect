@@ -127,6 +127,34 @@ func BenchmarkSession_ExchangeEcho(b *testing.B) {
 	}
 }
 
+// BenchmarkSession_PreviewPendingLimit previews a short prefix with a
+// large response already queued after it.
+func BenchmarkSession_PreviewPendingLimit(b *testing.B) {
+	conn := newChunkConn([]byte("a!b!" + strings.Repeat("x", 128<<10)))
+	conn.eof = true
+	s, err := expect.NewSession(conn)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	<-s.Done()
+	c := expect.Case{Pattern: expect.Literal("!"), NoConsume: true}
+	c.Handler = func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+		if r.End == 4 {
+			return expect.Return, nil
+		}
+		return expect.Continue, nil
+	}
+	cases := []expect.Case{c}
+	limit := expect.WithPendingLimit(4)
+	b.ReportAllocs()
+	for b.Loop() {
+		if r, err := s.Poll(b.Context(), cases, limit); err != nil || r.Before != "a!b" {
+			b.Fatalf("preview: %v, %v", r, err)
+		}
+	}
+}
+
 // BenchmarkSession_PreviewBatch exercises many callbacks over one snapshot.
 // A preview leaves the growing prefix available as Result.Before.
 func BenchmarkSession_PreviewBatch(b *testing.B) {

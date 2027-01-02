@@ -3,6 +3,7 @@ package expect_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -10,6 +11,40 @@ import (
 
 	"github.com/gatework/expect"
 )
+
+func TestPendingLimitPreviewSnapshots(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithTerminalFilter())
+		want := []string{"a", "a!b", "a!b!c", "a!X", "a!X!d"}
+		var seen []string
+		c := expect.Case{Pattern: expect.Literal("!"), NoConsume: true}
+		c.Handler = func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+			seen = append(seen, r.Before)
+			if len(seen) == len(want) {
+				return expect.Return, nil
+			}
+			return expect.Continue, nil
+		}
+		// Erase two previously previewed matches, then redraw the line.
+		// The final read extends beyond the accepted 14-byte raw prefix.
+		bg, err := s.StartBackground(t.Context(), []expect.Case{c}, expect.WithPendingLimit(14), expect.WithTimeout(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, chunk := range []string{"a!", "b!", "c!", "\b\b\b\bX!", "d!pending"} {
+			p.say(chunk)
+			synctest.Wait()
+		}
+		if _, err := bg.Wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r, err := s.Poll(t.Context(), []expect.Case{lit("tail", "pending")})
+		if err != nil || r.Before != "a!X!d!" || !slices.Equal(seen, want) {
+			t.Fatalf("snapshots %q, remaining %q, err %v", seen, r.Before, err)
+		}
+	})
+}
 
 func TestPendingLimitExchange(t *testing.T) {
 	t.Parallel()

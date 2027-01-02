@@ -23,18 +23,20 @@ func (it *interaction) localInput(ctx context.Context, c chunk) (bool, error) {
 			data, escaped = data[:i], true
 		}
 	}
-	it.inputEOF = !escaped && cleanEOF(c.err)
+	eof := cleanEOF(c.err)
+	it.inputEOF = !escaped && eof
 	it.held = append(it.held, data...)
-	if done, err := it.matchLocal(ctx, escaped || c.err != nil); done || err != nil {
+	done, err := it.matchLocal(ctx, escaped || c.err != nil)
+	// Read may deliver the last macro or escape together with an error.
+	// No later receiver can observe a failure on this owned input.
+	if c.err != nil && !eof {
+		return true, joinInteractionError(err, "read input", c.err)
+	}
+	if done || err != nil || escaped {
 		return true, err
 	}
-	switch {
-	case escaped:
-		return true, nil
-	case it.inputEOF:
+	if eof {
 		return it.localEvent(ctx, patternEOF)
-	case c.err != nil:
-		return true, &streamError{op: "interact: read input", cause: c.err}
 	}
 	return false, nil
 }
@@ -236,7 +238,7 @@ func (rd *reader) loop() {
 
 func (rd *reader) stop() error {
 	close(rd.quit)
-	err := rd.r.Close()
+	err := closeStream(rd.r)
 	rd.wg.Wait()
 	return err
 }
