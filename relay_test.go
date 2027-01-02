@@ -292,7 +292,10 @@ func TestRelay_AbnormalHandler(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, p := pipe(t)
 				idle, _ := pipe(t)
-				c := lit("exit", "!")
+				if err := s.RedactPattern(regexp.MustCompile(`^field (\w+) END ok$`)); err != nil {
+					t.Fatal(err)
+				}
+				c := lit("exit", " END")
 				c.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
 					if kind == expect.CallbackPanicked {
 						panic("sensitive value")
@@ -300,16 +303,43 @@ func TestRelay_AbnormalHandler(t *testing.T) {
 					runtime.Goexit()
 					return expect.Return, nil
 				}
-				p.say("!")
+				p.say("complete\nfield fixture END ok\nnext!")
+				synctest.Wait()
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
-				err := expect.Relay(ctx, []expect.Route{{Source: s, Cases: []expect.Case{c}}, {Source: idle}})
+				var out bytes.Buffer
+				err := expect.Relay(ctx, []expect.Route{{Source: s, Cases: []expect.Case{c}, Output: &out}, {Source: idle}})
 				ce, ok := errors.AsType[*expect.CallbackError](err)
 				if !ok || ce.Kind != kind || strings.Contains(err.Error(), "sensitive value") || ctx.Err() != nil {
 					t.Fatalf("Relay=%v, context=%v", err, ctx.Err())
 				}
+				if out.String() != "complete\nfield "+expect.Mask {
+					t.Fatalf("final output %q", out.String())
+				}
+				if r, err := s.Poll(t.Context(), []expect.Case{lit("tail", " ok\nnext!")}); err != nil || r.Before != "" {
+					t.Fatalf("pending input: %+v, %v", r, err)
+				}
 			})
 		})
+	}
+}
+
+func TestRelay_AbnormalHandlerAndFlushFailure(t *testing.T) {
+	t.Parallel()
+	s, p := pipe(t)
+	if err := s.RedactPattern(regexp.MustCompile(`^field (\w+) END ok$`)); err != nil {
+		t.Fatal(err)
+	}
+	p.say("complete\nfield fixture END")
+	c := lit("exit", " END")
+	c.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+		panic("private handler details")
+	}
+	out := &failingOutput{failAt: 2, cause: privateIOError("private output details")}
+	err := forwardPending(t.Context(), s, out, []expect.Case{c}, true)
+	ce, ok := errors.AsType[*expect.CallbackError](err)
+	if !ok || ce.Kind != expect.CallbackPanicked || out.calls != 2 || !errors.Is(err, out.cause) || strings.Contains(err.Error(), "private") {
+		t.Fatalf("calls=%d, err=%v", out.calls, err)
 	}
 }
 

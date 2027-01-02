@@ -48,6 +48,7 @@ type Session struct {
 	rxPartialLine bool   // that prefix did not end at LF
 	version       uint64 // changes whenever rx changes
 	rewrites      uint64 // counts consumption and erasures of pending bytes; scans restart
+	unchanged     int    // text prefix left untouched by the latest rewrite
 
 	rules atomic.Pointer[ruleSet]
 
@@ -68,7 +69,7 @@ type Session struct {
 	// scope ends when the session closes; it bounds handler contexts. It
 	// is lifecycle state, not a request context.
 	scope          context.Context //nolint:containedctx // lifecycle scope, cancelled by Close
-	cancel         context.CancelFunc
+	cancel         context.CancelCauseFunc
 	closed         atomic.Bool
 	done           chan struct{}
 	closeOnce      sync.Once
@@ -117,7 +118,7 @@ func NewSession(t io.ReadWriteCloser, opts ...SessionOption) (*Session, error) {
 		s.txFilter = s.rxFilter.Clone()
 		s.tap = &tapState{}
 	}
-	s.scope, s.cancel = context.WithCancel(context.Background())
+	s.scope, s.cancel = context.WithCancelCause(context.Background())
 	s.log = o.logger.With("session", s.id, "label", o.label)
 	s.logOpened(s.scope)
 	s.emit(s.scope, Event{Op: OpOpen})
@@ -238,7 +239,7 @@ func (s *Session) closeAfter(cause error, reported <-chan struct{}) {
 		s.end(cause)
 		s.closed.Store(true)
 		close(s.done)
-		s.cancel()
+		s.cancel(cause)
 		go func() {
 			defer close(s.finished)
 			err := s.closeTransport()
@@ -274,10 +275,15 @@ func (s *Session) scoped(ctx context.Context) (context.Context, context.CancelFu
 
 // closedErr turns an interruption caused by Close into ErrClosed.
 func (s *Session) closedErr(err error) error {
-	if err != nil && s.closed.Load() && !errors.Is(err, ErrClosed) {
-		return errors.Join(ErrClosed, err)
+	if err == nil || !s.closed.Load() || errors.Is(err, ErrClosed) {
+		return err
 	}
-	return err
+	// A failed reply may itself have retired the session. Session.Err
+	// records the first input error, which could be an earlier EOF.
+	if errors.Is(err, context.Cause(s.scope)) {
+		return err
+	}
+	return errors.Join(ErrClosed, err)
 }
 
 func newID() string {

@@ -296,7 +296,7 @@ func TestBackground_StopDuringReply(t *testing.T) {
 				synctest.Wait() // the rest of the reply is still blocked
 				err = b.Stop(t.Context())
 				write, ok := errors.AsType[*expect.WriteError](err)
-				if !ok || write.Written != len(tt.received) || !errors.Is(err, context.Canceled) {
+				if !ok || write.Written != len(tt.received) || !errors.Is(err, context.Canceled) || errors.Is(err, expect.ErrClosed) {
 					t.Fatalf("Stop returned %v, session error = %v", err, s.Err())
 				}
 				if _, err := b.Wait(t.Context()); !errors.Is(err, write) || !errors.Is(s.Err(), write) {

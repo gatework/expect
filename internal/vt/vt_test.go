@@ -36,7 +36,8 @@ func TestFilter(t *testing.T) {
 			t.Parallel()
 			b := NewBuffer(true)
 			b.Append([]byte(tt.buf))
-			rewrote := b.Append([]byte(tt.in))
+			before := len(b.Bytes(false))
+			rewrote := b.Append([]byte(tt.in)) < before
 			got := b.Bytes(false)
 			if string(got) != tt.want || rewrote != tt.rewrote {
 				t.Fatalf("got %q rewrote %v, want %q %v", got, rewrote, tt.want, tt.rewrote)
@@ -112,7 +113,7 @@ func TestBufferPlainThenRedraw(t *testing.T) {
 	if len(b.text.data) != 0 || len(b.spans.v) != 0 {
 		t.Fatal("plain input duplicated")
 	}
-	if !b.Append([]byte("\b\x1b[32m乙#")) || string(b.Bytes(false)) != "port乙#" {
+	if b.Append([]byte("\b\x1b[32m乙#")) != len("port") || string(b.Bytes(false)) != "port乙#" {
 		t.Fatalf("redraw: %q", b.Bytes(false))
 	}
 	if b.SourceLen(len("port乙"), false) != len("port甲\b\x1b[32m乙") {
@@ -126,5 +127,52 @@ func TestBufferPlainThenRedraw(t *testing.T) {
 	b.Append([]byte("next"))
 	if b.split || string(b.Bytes(false)) != "next" {
 		t.Fatal("plain view did not resume")
+	}
+}
+
+func TestBufferLateColorReusesText(t *testing.T) {
+	t.Parallel()
+	chunk := bytes.Repeat([]byte("a"), 4096)
+	for _, tail := range [][]string{{"\x1b[1mr1#"}, {"\x1b", "[1m", "r1#"}} {
+		b := NewBuffer(true)
+		for range 200 {
+			b.Append(chunk)
+		}
+		for _, p := range tail {
+			b.Append([]byte(p))
+		}
+		if got := b.Bytes(false); len(got) != 800<<10+3 || !bytes.HasSuffix(got, []byte("r1#")) {
+			t.Fatal("incorrect colored prompt")
+		}
+		b.Consume(len(b.Bytes(false)), false)
+		if cap(b.text.data) < 800<<10 || cap(b.text.data) > shrinkCap {
+			t.Errorf("text capacity after late color: %d", cap(b.text.data))
+		}
+	}
+}
+
+func BenchmarkBufferLateColor(b *testing.B) {
+	buf := NewBuffer(true)
+	chunk := bytes.Repeat([]byte("a"), 4096)
+	tail := []byte("\x1b[1mr1#")
+	b.ReportAllocs()
+	b.SetBytes(800 << 10)
+	for b.Loop() {
+		for range 200 {
+			buf.Append(chunk)
+		}
+		buf.Append(tail)
+		buf.Consume(len(buf.Bytes(false)), false)
+	}
+}
+
+func TestBufferLateInvisibleReset(t *testing.T) {
+	t.Parallel()
+	b := NewBuffer(true)
+	b.Append(bytes.Repeat([]byte("a"), shrinkCap))
+	b.Append([]byte("\x1b[0m"))
+	b.Consume(shrinkCap, false)
+	if string(b.Bytes(true)) != "\x1b[0m" || len(b.Bytes(false)) != 0 || cap(b.text.data) != shrinkCap {
+		t.Fatalf("pending raw %d, visible %d, capacity %d", b.Len(), len(b.Bytes(false)), cap(b.text.data))
 	}
 }

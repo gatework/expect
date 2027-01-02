@@ -30,27 +30,38 @@ func (b *Buffer) Len() int { return len(b.raw.bytes()) }
 // Grow reserves space for n additional raw bytes.
 func (b *Buffer) Grow(n int) { b.raw.grow(n) }
 
-// Append adds p to the raw input and updates terminal text. It reports
-// whether the terminal edited text already present before p.
-func (b *Buffer) Append(p []byte) bool {
-	start := b.wireStart + uint64(b.Len())
+// Append adds p to the raw input and returns the length of the previous
+// text prefix left untouched, even if erased bytes were drawn again.
+func (b *Buffer) Append(p []byte) int {
+	n := b.Len()
 	b.raw.grow(len(p))
 	b.raw.data = append(b.raw.data, p...)
 	if !b.terminal {
-		return false
+		return n
 	}
 	// Plain CLI output needs neither a second copy nor an offset map.
 	// A later erase can still reach into the unconsumed prefix.
 	if !b.split {
 		if groundRun(p) == len(p) {
-			return false
+			return n
 		}
 		b.split = true
-		prefix := b.raw.bytes()[:b.Len()-len(p)]
+		prefix := b.raw.bytes()[:n]
+		// Reserve for both the prefix and the first edited chunk. A
+		// colored prompt after a large plain body would otherwise copy
+		// the entire prefix twice.
+		if len(prefix) > 0 {
+			reserve := b.Len()
+			if len(prefix) <= shrinkCap {
+				// Invisible controls alone should not evict a reusable window.
+				reserve = min(reserve, shrinkCap)
+			}
+			b.text.grow(reserve)
+		}
 		out := sink{window: &b.text, spans: &b.spans}
 		out.write(prefix, b.wireStart)
 	}
-	return b.filter.append(&b.text, p, &b.spans, start)
+	return b.filter.append(&b.text, p, &b.spans, b.wireStart+uint64(n))
 }
 
 // SourceLen returns how many raw bytes a prefix in the given view spans.
@@ -97,7 +108,14 @@ func (w *byteWindow) grow(n int) {
 	if w.head >= len(left) && n <= cap(w.data)-len(left) {
 		w.data = w.data[:copy(w.data, left)]
 	} else {
-		w.data = append(make([]byte, 0, max(len(left)+n, 2*cap(w.data))), left...)
+		// Don't cross the retention threshold just because we doubled
+		// capacity. The rest of a split prompt may need only a few bytes.
+		need := len(left) + n
+		size := max(need, 2*cap(w.data))
+		if cap(w.data) < shrinkCap && need <= shrinkCap {
+			size = min(size, shrinkCap)
+		}
+		w.data = append(make([]byte, 0, size), left...)
 	}
 	w.head = 0
 }

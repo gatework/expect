@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -475,6 +476,74 @@ func TestSession_PollUsesQueuedInputAtEntry(t *testing.T) {
 			t.Fatalf("next poll: match=%q, err=%v", r.Match, err)
 		}
 	})
+}
+
+func TestStreamingFallback_RetainedPreview(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := pipe(t, expect.WithBufferLimit(8))
+		p.say("123456!x")
+		synctest.Wait()
+		peek := lit("preview", "!")
+		peek.NoConsume, peek.Limit = true, 1
+		var previews int
+		peek.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+			previews++
+			return expect.Continue, nil
+		}
+		var streamed strings.Builder
+		stream := expect.WithStreamingFallback(func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+			streamed.WriteString(r.Match)
+			return expect.Continue, nil
+		})
+		r, err := s.Poll(t.Context(), []expect.Case{peek}, stream)
+		if !errors.Is(err, expect.ErrTimeout) || previews != 1 || streamed.String() != "1234" || r.Before != "56!x" {
+			t.Fatalf("previews=%d streamed=%q pending=%q err=%v", previews, streamed.String(), r.Before, err)
+		}
+		if r, err := s.Poll(t.Context(), []expect.Case{lit("tail", "56!x")}); err != nil || r.Before != "" {
+			t.Fatalf("pending suffix: %+v, %v", r, err)
+		}
+	})
+}
+
+func TestStreamingFallback_PreviewAfterTerminalEdit(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, tail, pattern, edit string
+		want                      []int // preview starts relative to the current buffer
+	}{
+		{"edit after preview", "56!x", "!", "\bY", []int{6}},
+		{"erase and redraw preview", "56!x", "!", "\b\b!Y", []int{6, 2}},
+		{"redraw last of two previews", "!6!x", "!", "\b\b!Y", []int{4, 6, 2}},
+		{"redraw part of preview", "56!x", "6!", "\b\b!Y", []int{5, 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, p := pipe(t, expect.WithTerminalFilter(), expect.WithBufferLimit(8))
+				p.say("1234" + tt.tail)
+				synctest.Wait()
+				peek := lit("preview", tt.pattern)
+				peek.NoConsume, peek.Limit = true, len(tt.want)
+				var previews []int
+				peek.Handler = func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+					previews = append(previews, r.Start)
+					return expect.Continue, nil
+				}
+				var streamed strings.Builder
+				stream := expect.WithStreamingFallback(func(_ context.Context, _ *expect.Session, r expect.Result) (expect.Action, error) {
+					streamed.WriteString(r.Match)
+					p.say(tt.edit)
+					synctest.Wait()
+					return expect.Continue, nil
+				})
+				r, err := s.Expect(t.Context(), []expect.Case{peek, lit("done", "Y")}, stream, expect.WithTimeout(time.Second))
+				if err != nil || !slices.Equal(previews, tt.want) || streamed.String() != "1234" || r.Before != strings.TrimSuffix(tt.tail, "x") || r.Match != "Y" {
+					t.Fatalf("previews=%v streamed=%q result=%+v err=%v", previews, streamed.String(), r, err)
+				}
+			})
+		})
+	}
 }
 
 // TestWithStreamingFallback checks that a large unmatched output is handed

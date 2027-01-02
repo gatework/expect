@@ -43,7 +43,7 @@ type filter struct {
 	plain bool // the CSI parameters are digits only
 }
 
-func (f *filter) append(w *byteWindow, p []byte, spans *retainedSpans, start uint64) bool {
+func (f *filter) append(w *byteWindow, p []byte, spans *retainedSpans, start uint64) int {
 	out := sink{window: w, floor: len(w.bytes()), spans: spans}
 	for i := 0; i < len(p); i++ {
 		c := p[i]
@@ -52,7 +52,7 @@ func (f *filter) append(w *byteWindow, p []byte, spans *retainedSpans, start uin
 			end := i + groundRun(p[i:])
 			out.write(p[i:end], start+uint64(i))
 			if end == len(p) {
-				return out.rewrote
+				return out.floor
 			}
 			i = end
 			if p[i] == esc {
@@ -74,7 +74,7 @@ func (f *filter) append(w *byteWindow, p []byte, spans *retainedSpans, start uin
 			f.str(c)
 		}
 	}
-	return out.rewrote
+	return out.floor
 }
 
 // groundRun returns the bytes preceding the next escape or backspace.
@@ -141,10 +141,9 @@ const maxCount = 1e4
 
 // sink is the buffer one Append writes to.
 type sink struct {
-	window  *byteWindow
-	floor   int // visible size before Append, lowered by erasure
-	rewrote bool
-	spans   *retainedSpans
+	window *byteWindow
+	floor  int // visible size before Append, lowered by erasure
+	spans  *retainedSpans
 }
 
 func (s *sink) write(p []byte, start uint64) {
@@ -166,7 +165,5 @@ func (s *sink) erase(n int) {
 	}
 	s.window.data = s.window.data[:s.window.head+len(after)]
 	s.spans.erase(len(before) - len(after))
-	if len(after) < s.floor {
-		s.floor, s.rewrote = len(after), true
-	}
+	s.floor = min(s.floor, len(after))
 }

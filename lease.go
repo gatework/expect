@@ -156,10 +156,14 @@ func (l *lease) pull() bool {
 		return n > 0
 	}
 	s.pending.Grow(n)
+	before := len(s.pending.Bytes(false))
+	unchanged := before
 	for _, c := range chunks {
-		if s.pending.Append(c) {
-			s.rewrites++
-		}
+		unchanged = min(unchanged, s.pending.Append(c))
+	}
+	if unchanged < before {
+		s.rewrites++
+		s.unchanged = unchanged
 	}
 	if n >= readSize && s.dec == nil {
 		s.in.recycle(chunks)
@@ -179,10 +183,16 @@ func (l *lease) limit() int {
 	return l.s.o.bufferLimit
 }
 
+// A per-wait limit takes precedence over event cases and forwarding.
+// A text match that fits may still consume its prefix from a larger read.
+func (l *lease) overPendingLimit() bool {
+	return l.pendingLimit > 0 && l.overLimit()
+}
+
 // Avoid duplicating an oversized pending buffer on failure. Legacy waits
 // without a per-wait ceiling still return a snapshot of the unread input.
 func (l *lease) failed() Result {
-	if l.pendingLimit > 0 && l.overLimit() {
+	if l.overPendingLimit() {
 		return failed(l.s.id, nil)
 	}
 	return failed(l.s.id, l.s.rx)
@@ -213,6 +223,7 @@ func (l *lease) consumeInput(n int, raw bool) {
 	s.rx = s.pending.Bytes(l.raw)
 	s.version++
 	s.rewrites++
+	s.unchanged = 0
 }
 
 // ended reports whether input ended and nothing is queued any more.

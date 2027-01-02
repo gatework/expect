@@ -403,6 +403,9 @@ func canCompleteFold(partial, want []byte) bool {
 	}
 }
 
+// PartialRune reports whether the last rune needs another read.
+func PartialRune(buf []byte) bool { return completeUTF8(buf) < len(buf) }
+
 // completeUTF8 returns the length of buf without a trailing incomplete
 // UTF-8 sequence.
 func completeUTF8(buf []byte) int {

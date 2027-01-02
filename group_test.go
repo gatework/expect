@@ -3,6 +3,7 @@ package expect_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -10,6 +11,77 @@ import (
 
 	"github.com/gatework/expect"
 )
+
+func TestGroup_ContinueAtEOF(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"match", "remove ended", "remove live", "exhausted", "timeout", "idle"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				a, pa := pipe(t)
+				b, pb := pipe(t)
+				g, err := expect.NewGroup(a, b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = pa.conn.Close()
+				synctest.Wait()
+				var calls int
+				ended := expect.Case{Pattern: expect.Default(), Sessions: []*expect.Session{a}}
+				ended.Handler = func(context.Context, *expect.Session, expect.Result) (expect.Action, error) {
+					calls++
+					return expect.ContinueKeepTimer, nil
+				}
+				cases := []expect.Case{ended, lit("prompt", "#")}
+				if mode == "exhausted" {
+					ended.Pattern, ended.Sessions = expect.EOF(), []*expect.Session{b}
+					cases = append(cases, ended)
+				}
+				opt := expect.WithTimeout(time.Second)
+				if mode == "idle" {
+					opt = expect.WithIdleTimeout(time.Second)
+				}
+				var got *expect.Session
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					got, _, err = g.Expect(t.Context(), cases, opt)
+				}()
+				synctest.Wait()
+				want, count := b, 1
+				var wantErr error
+				switch mode {
+				case "remove ended":
+					if err := g.Remove(t.Context(), a); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := a.Poll(t.Context(), nil); !errors.Is(err, io.EOF) {
+						t.Fatalf("removed member: %v", err)
+					}
+					pb.say("#")
+				case "remove live":
+					if err := g.Remove(t.Context(), b); err != nil {
+						t.Fatal(err)
+					}
+					want, wantErr = a, io.EOF
+				case "exhausted":
+					_ = pb.conn.Close()
+					count, wantErr = 2, io.EOF
+				case "timeout":
+					wantErr = expect.ErrTimeout
+				case "idle":
+					wantErr = expect.ErrIdleTimeout
+				default:
+					pb.say("#")
+				}
+				<-done
+				if got != want || !errors.Is(err, wantErr) || calls != count {
+					t.Fatalf("got %v, %v, %d calls, want %v, %v, %d calls", got, err, calls, want, wantErr, count)
+				}
+			})
+		})
+	}
+}
 
 func TestGroup_CancelMembershipChangeDuringAdmission(t *testing.T) {
 	t.Parallel()
